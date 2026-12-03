@@ -1,0 +1,7 @@
+/Quickstart_Replay_Plan_Completo_para_Codex.pdf
+__pycache__/
+*.egg-info/
+.venv/
+build/
+dist/
+/examples/fastapi-compose/.env
