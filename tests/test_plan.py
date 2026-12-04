@@ -4,18 +4,22 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from quickstart_replay.cli import main
 from quickstart_replay.plan import PlanBlocked, build_plan
+from quickstart_replay.runner import _check_compose, _checkout_commit, prepare_run
 
 
 CURL = "curl --fail --silent --show-error http://127.0.0.1:18080/health"
 README = f"## Quickstart (Linux)\n\n```bash\ncd demo\ndocker compose up -d --wait --wait-timeout 60\n{CURL}\n```\n"
 
 
-class PlanTests(unittest.TestCase):
+class RepositoryTestCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -40,6 +44,8 @@ class PlanTests(unittest.TestCase):
     def plan(self, ref="HEAD", section="Quickstart (Linux)", expect_status=200):
         return build_plan(self.repo, ref, "README.md", section, expect_status)
 
+
+class PlanTests(RepositoryTestCase):
     def test_cli_reads_a_commit_even_when_readme_has_local_edits(self):
         base_commit = self.git("rev-parse", "HEAD").decode().strip()
         self.commit(README.replace("18080", "18081"))
@@ -130,6 +136,135 @@ class PlanTests(unittest.TestCase):
 
         with self.assertRaisesRegex(PlanBlocked, r"README\.md:4:.*symlink or submodule"):
             self.plan()
+
+
+class PreflightTests(RepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.scratch = Path(temporary.name)
+        self.plan_path = self.scratch / "plan.json"
+        self.out = self.scratch / "run"
+        linux = patch("quickstart_replay.runner.sys", SimpleNamespace(platform="linux"))
+        tools = patch("quickstart_replay.runner.shutil.which", return_value="/usr/bin/tool")
+        compose = patch("quickstart_replay.runner._check_compose")
+        self.addCleanup(linux.stop)
+        self.addCleanup(tools.stop)
+        self.addCleanup(compose.stop)
+        linux.start()
+        self.which = tools.start()
+        self.compose = compose.start()
+
+    def save(self, document):
+        self.plan_path.write_text(json.dumps(document), encoding="utf-8")
+
+    def test_checks_out_pinned_commit_without_local_changes_and_removes_the_clone(self):
+        plan = self.plan(expect_status=204)
+        self.save(asdict(plan))
+        self.commit(README.replace("18080", "18081"))
+        self.readme.write_text("Local edits", encoding="utf-8")
+        (self.repo / "demo" / ".env").write_text("local settings", encoding="utf-8")
+        before = self.git("status", "--porcelain")
+
+        with prepare_run(self.plan_path) as (checkout, verified):
+            self.assertEqual(verified, plan)
+            self.assertEqual((checkout / "README.md").read_bytes(), README.encode())
+            self.assertFalse((checkout / "demo" / ".env").exists())
+            self.assertFalse((checkout / ".git" / "objects" / "info" / "alternates").exists())
+            head = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "--abbrev-ref", "HEAD"])
+            self.assertEqual(head.strip(), b"HEAD")
+
+        self.assertFalse(checkout.parent.exists())
+        self.assertEqual(self.git("status", "--porcelain"), before)
+
+    def test_fetches_an_unreferenced_commit_from_the_local_repository(self):
+        branch = self.git("symbolic-ref", "--short", "HEAD").decode().strip()
+        self.git("checkout", "--detach", "HEAD")
+        local_commit = self.commit(README.replace("18080", "18081"))
+        self.save(asdict(self.plan()))
+        self.git("checkout", branch)
+
+        with prepare_run(self.plan_path) as (checkout, plan):
+            self.assertEqual(plan.commit, local_commit)
+            self.assertIn("18081/health", (checkout / "README.md").read_text(encoding="utf-8"))
+
+    def test_cli_records_ready_after_preflight(self):
+        plan = self.plan()
+        self.save(asdict(plan))
+        with redirect_stdout(io.StringIO()) as output:
+            status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
+
+        self.assertEqual(status, 0)
+        self.assertIn(f"READY: preflight passed for {plan.commit}", output.getvalue())
+        evidence = json.loads((self.out / "preflight.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["status"], "READY")
+        self.assertEqual(evidence["commit"], plan.commit)
+        self.assertEqual(evidence["readme_sha256"], plan.readme_sha256)
+        self.compose.assert_called_once()
+
+    def test_altered_plan_exits_blocked_before_probing_compose(self):
+        plan = self.plan()
+        for field, value, message in (
+            ("readme_sha256", "0" * 64, "README digest differs"),
+            ("steps", [asdict(plan.steps[-1]) | {"argv": ["echo", "altered"]}], "does not match the steps"),
+            ("profile", "powershell", "unsupported plan profile"),
+            ("commit", "HEAD", "must pin a full Git commit ID"),
+        ):
+            with self.subTest(field=field), redirect_stderr(io.StringIO()) as errors:
+                self.save(asdict(plan) | {field: value})
+                status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
+                self.assertEqual(status, 2)
+                self.assertIn("BLOCKED: preflight: ", errors.getvalue())
+                self.assertIn(message, errors.getvalue())
+
+        self.assertFalse(self.out.exists())
+        self.compose.assert_not_called()
+
+    def test_detects_a_readme_changed_in_the_checkout_and_cleans_up(self):
+        self.save(asdict(self.plan()))
+        workspaces = []
+
+        def change_readme(source, commit, checkout, env):
+            _checkout_commit(source, commit, checkout, env)
+            workspaces.append(checkout.parent)
+            (checkout / "README.md").write_text("Changed during checkout", encoding="utf-8")
+
+        with patch("quickstart_replay.runner._checkout_commit", side_effect=change_readme):
+            with self.assertRaisesRegex(PlanBlocked, "README digest differs"):
+                with prepare_run(self.plan_path):
+                    self.fail("modified checkout was accepted")
+
+        self.assertFalse(workspaces[0].exists())
+        self.compose.assert_not_called()
+
+    def test_missing_tool_is_identified_before_cloning(self):
+        self.save(asdict(self.plan()))
+        self.which.side_effect = lambda tool, path: None if tool == "curl" else "/usr/bin/tool"
+        with patch("quickstart_replay.runner._checkout_commit") as checkout:
+            with self.assertRaisesRegex(PlanBlocked, "required executable 'curl' was not found"):
+                with prepare_run(self.plan_path):
+                    self.fail("missing curl was accepted")
+        checkout.assert_not_called()
+
+    def test_windows_is_blocked_at_preflight(self):
+        self.save(asdict(self.plan()))
+        with patch("quickstart_replay.runner.sys", SimpleNamespace(platform="win32")):
+            with self.assertRaisesRegex(PlanBlocked, "requires a Linux host"):
+                with prepare_run(self.plan_path):
+                    self.fail("Windows was accepted for linux-bash")
+
+    def test_compose_probe_instantiates_no_services(self):
+        with patch("quickstart_replay.runner.subprocess.run") as run:
+            run.return_value.stdout = b"v5.7.1\n"
+            _check_compose(self.scratch, {"PATH": "/usr/bin"})
+        self.assertEqual(run.call_args.args[0], ["docker", "compose", "version", "--short"])
+
+    def test_compose_v1_is_rejected(self):
+        with patch("quickstart_replay.runner.subprocess.run") as run:
+            run.return_value.stdout = b"1.29.2\n"
+            with self.assertRaisesRegex(PlanBlocked, "Docker Compose v2 or later is required"):
+                _check_compose(self.scratch, {"PATH": "/usr/bin"})
 
 
 if __name__ == "__main__":
