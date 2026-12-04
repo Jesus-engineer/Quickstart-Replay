@@ -9,6 +9,10 @@ description = "Replay a documented quickstart from a clean Git checkout."
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
+dependencies = ["markdown-it-py>=3,<5"]
+
+[project.scripts]
+quickstart-replay = "quickstart_replay.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

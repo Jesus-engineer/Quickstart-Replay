@@ -2,6 +2,18 @@
 
 Quickstart Replay aims to verify a project’s Quickstart from a clean Git checkout and identify the first documented step that fails. The first milestone tracks the FastAPI example used to develop the verifier. See [BP-01 and its tasks on GitHub](https://github.com/Jesus-engineer/Quickstart-Replay/milestone/1).
 
+## Plan a Quickstart
+
+Install the CLI from this repository with `python -m pip install -e .` using Python 3.11 or newer. The planner needs Git and reads the README from the selected commit. You can generate a plan on Linux or Windows for the Linux/Bash profile.
+
+```bash
+quickstart-replay plan --repo . --ref HEAD --readme examples/fastapi-compose/README.md --section "Healthy Quickstart (Linux)" --out plan.json
+```
+
+The JSON records the commit SHA, the README's SHA-256 digest, and each command's original line number and argument list. The curl step expects HTTP 200 by default. Set `--expect-status` if the documented check expects another status. Planning reads the commands without executing them.
+
+Select one exact heading with `bash` or `sh` code fences and one simple command per line. The profile supports `cd` and `cp` within the checkout, `docker compose up` with detach, build, and wait options, and one `curl` check against a loopback HTTP(S) URL. A missing or repeated heading or an unsupported step produces `BLOCKED` with exit code 2.
+
 ## Try the FastAPI fixture
 
 Use Bash with Docker Engine, Docker Compose v2, and curl. The fixture binds its HTTP port to `127.0.0.1:18080` and uses a synthetic `.env.example`. Run these commands from the repository root to work in a fresh temporary directory.
