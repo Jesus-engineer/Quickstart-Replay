@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -138,7 +138,9 @@ class PlanTests(RepositoryTestCase):
             self.plan()
 
 
-class PreflightTests(RepositoryTestCase):
+class PreflightTestCase(RepositoryTestCase):
+    """Linux preflight with the host tools and the Compose probe replaced by stubs."""
+
     def setUp(self):
         super().setUp()
         temporary = tempfile.TemporaryDirectory()
@@ -159,6 +161,8 @@ class PreflightTests(RepositoryTestCase):
     def save(self, document):
         self.plan_path.write_text(json.dumps(document), encoding="utf-8")
 
+
+class PreflightTests(PreflightTestCase):
     def test_checks_out_pinned_commit_without_local_changes_and_removes_the_clone(self):
         plan = self.plan(expect_status=204)
         self.save(asdict(plan))
@@ -192,7 +196,9 @@ class PreflightTests(RepositoryTestCase):
     def test_cli_records_ready_after_preflight(self):
         plan = self.plan()
         self.save(asdict(plan))
-        with redirect_stdout(io.StringIO()) as output:
+        # Later tests cover execution; here every Quickstart command is assumed to succeed.
+        steps = patch("quickstart_replay.runner._run_step", side_effect=lambda *args, **options: replace(args[2], status="PASS"))
+        with steps, redirect_stdout(io.StringIO()) as output:
             status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
 
         self.assertEqual(status, 0)

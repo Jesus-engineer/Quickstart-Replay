@@ -1,4 +1,4 @@
-"""Validate an execution plan in a temporary checkout before starting a run."""
+"""Validate an execution plan in a temporary checkout, then run its approved steps."""
 
 import hashlib
 import json
@@ -7,13 +7,149 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .plan import Plan, PlanBlocked, build_plan, run_git
+from .plan import Plan, PlanBlocked, Step, build_plan, run_git
+
+PASS = "PASS"
+FAIL = "FAIL"
+PENDING = "PENDING"
+EXIT_CODE = "exit_code"
+TIMEOUT = "timeout"
+RUN_TIMEOUT = "run_timeout"
+DEFAULT_STEP_TIMEOUT = 300
+DEFAULT_RUN_TIMEOUT = 600
+OUTPUT_LIMIT = 64 * 1024
+
+
+@dataclass
+class StepResult:
+    step: str
+    line: int
+    argv: list[str]
+    cwd: str
+    status: str
+    exit_code: int | None = None
+    cause: str | None = None
+    expected_status: int | None = None
+    elapsed_seconds: float = 0.0
+    stdout: str = ""
+    stderr: str = ""
+    output_truncated: bool = False
+
+
+@dataclass
+class RunResult:
+    schema_version: int
+    run_id: str
+    status: str
+    commit: str
+    readme: str
+    readme_sha256: str
+    profile: str
+    steps: list[StepResult]
+    first_failure: dict[str, object] | None
+
+
+def execute_plan(
+    checkout: Path,
+    plan: Plan,
+    *,
+    step_timeout: float = DEFAULT_STEP_TIMEOUT,
+    run_timeout: float = DEFAULT_RUN_TIMEOUT,
+) -> RunResult:
+    """Run the planned commands in source order and stop at the first failure."""
+    if step_timeout <= 0 or run_timeout <= 0:
+        raise ValueError("timeouts must be positive numbers of seconds")
+
+    env = _tool_environment()
+    deadline = time.monotonic() + run_timeout
+    cwd = "."
+    results: list[StepResult] = []
+    for index, step in enumerate(plan.steps, 1):
+        result = StepResult(f"{index:02d}", step.line, step.argv, cwd, PENDING, expected_status=step.expected_status)
+        results.append(result)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result.status, result.cause = FAIL, RUN_TIMEOUT
+            break
+        if step.argv[0] == "cd":
+            # The planner accepted this path against the tracked tree; it cannot fail here.
+            cwd = _change_directory(cwd, step.argv[1])
+            result.status = PASS
+            continue
+        results[-1] = _run_step(checkout / cwd, step, result, env, timeout=min(step_timeout, remaining))
+        if results[-1].status == FAIL:
+            break
+    # Steps after the failure were never attempted; keep them so the report accounts for every line.
+    results.extend(
+        StepResult(f"{later:02d}", step.line, step.argv, cwd, PENDING, expected_status=step.expected_status)
+        for later, step in enumerate(plan.steps[index:], index + 1)
+    )
+
+    failure = next((result for result in results if result.status == FAIL), None)
+    first_failure = None if failure is None else {
+        "step": failure.step, "line": failure.line, "exit_code": failure.exit_code, "cause": failure.cause,
+    }
+    return RunResult(
+        schema_version=1,
+        run_id=uuid.uuid4().hex,
+        status=FAIL if failure is not None else PASS,
+        commit=plan.commit,
+        readme=plan.readme,
+        readme_sha256=plan.readme_sha256,
+        profile=plan.profile,
+        steps=results,
+        first_failure=first_failure,
+    )
+
+
+def _change_directory(cwd: str, path: str) -> str:
+    parts = [] if cwd == "." else cwd.split("/")
+    for component in path.split("/"):
+        if component in {"", "."}:
+            continue
+        if component == "..":
+            parts.pop()
+        else:
+            parts.append(component)
+    return "/".join(parts) or "."
+
+
+def _run_step(directory: Path, step: Step, result: StepResult, env: dict[str, str], timeout: float) -> StepResult:
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            step.argv, cwd=directory, env=env, capture_output=True, check=False, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout, stderr, truncated = _capture(error.stdout, error.stderr)
+        return replace(
+            result, status=FAIL, cause=TIMEOUT, elapsed_seconds=time.monotonic() - started,
+            stdout=stdout, stderr=stderr, output_truncated=truncated,
+        )
+    stdout, stderr, truncated = _capture(completed.stdout, completed.stderr)
+    return replace(
+        result,
+        status=PASS if completed.returncode == 0 else FAIL,
+        exit_code=completed.returncode,
+        cause=None if completed.returncode == 0 else EXIT_CODE,
+        elapsed_seconds=time.monotonic() - started,
+        stdout=stdout, stderr=stderr, output_truncated=truncated,
+    )
+
+
+def _capture(*outputs: bytes | None) -> tuple[str, str, bool]:
+    """Decode at most OUTPUT_LIMIT bytes of each stream and report whether anything was cut."""
+    limited = [(output or b"")[:OUTPUT_LIMIT] for output in outputs]
+    truncated = any(len(output or b"") > OUTPUT_LIMIT for output in outputs)
+    return *(part.decode("utf-8", errors="replace") for part in limited), truncated
 
 
 @contextmanager
@@ -88,6 +224,8 @@ def _tool_environment() -> dict[str, str]:
     env["PATH"] = os.pathsep.join(
         path for path in os.get_exec_path() if os.path.isabs(path)
     )
+    if "DOCKER_CONFIG" in os.environ:
+        env["DOCKER_CONFIG"] = os.environ["DOCKER_CONFIG"]
     return env
 
 
@@ -131,8 +269,6 @@ def _verify_plan(document: dict, expect_status: int, checkout: Path, env: dict[s
 
 
 def _check_compose(workspace: Path, env: dict[str, str]) -> None:
-    if "DOCKER_CONFIG" in os.environ:
-        env = env | {"DOCKER_CONFIG": os.environ["DOCKER_CONFIG"]}
     try:
         result = subprocess.run(
             ["docker", "compose", "version", "--short"], cwd=workspace, env=env,
