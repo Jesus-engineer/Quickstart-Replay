@@ -14,6 +14,16 @@ The JSON records the commit SHA, the README's SHA-256 digest, and each command's
 
 Select one exact heading with `bash` or `sh` code fences and one simple command per line. The profile supports `cd` and `cp` within the checkout, `docker compose up` with detach, build, and wait options, and one `curl` check against a loopback HTTP(S) URL. A missing or repeated heading or an unsupported step produces `BLOCKED` with exit code 2.
 
+## Validate a saved plan
+
+On Linux with Git, curl, Docker, and the Docker Compose plugin, run the preflight against a plan generated for a repository on that host.
+
+```bash
+quickstart-replay run --plan plan.json --out run-base
+```
+
+The command checks out the pinned commit in a temporary clone, compares the README digest and command list, and records `READY` in `run-base/preflight.json`. `READY` confirms preflight. To start the fixture and check HTTP, follow the Docker instructions below. An invalid plan, an unsupported host, or a missing prerequisite produces `BLOCKED` with exit code 2.
+
 ## Try the FastAPI fixture
 
 Use Bash with Docker Engine, Docker Compose v2, and curl. The fixture binds its HTTP port to `127.0.0.1:18080` and uses a synthetic `.env.example`. Run these commands from the repository root to work in a fresh temporary directory.
