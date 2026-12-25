@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 
 from .plan import PlanBlocked, build_plan
 from .runner import (
-    DEFAULT_RUN_TIMEOUT, DEFAULT_STEP_TIMEOUT, EXIT_CODE, FAIL, PASS, RUN_TIMEOUT, TIMEOUT, RunResult,
+    DEFAULT_RUN_TIMEOUT, DEFAULT_STEP_TIMEOUT, EXIT_CODE, FAIL, PASS, RUN_TIMEOUT, START_ERROR, TIMEOUT, RunResult,
     execute_plan, prepare_run,
 )
 
@@ -29,7 +29,8 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--section", required=True, help="exact README heading")
     plan.add_argument("--expect-status", type=int, default=200, help="expected HTTP status (default: 200)")
     plan.add_argument("--out", type=Path, required=True, help="JSON output file")
-    run = commands.add_parser("run", help="validate an execution plan in a clean checkout")
+    run_help = "validate and run a saved execution plan in a clean checkout"
+    run = commands.add_parser("run", help=run_help, description=run_help)
     run.add_argument("--plan", type=Path, required=True, help="saved execution plan")
     run.add_argument("--out", type=Path, required=True, help="directory for preflight and run evidence")
     run.add_argument(
@@ -55,7 +56,22 @@ def main(argv: list[str] | None = None) -> int:
     return _write_json(options.out, asdict(result))
 
 
+def _clear_evidence(out: Path) -> int:
+    for name in ("run.json", "preflight.json"):
+        path = out / name
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"ERROR: could not remove {path}: {error}", file=sys.stderr)
+            return 3
+    return 0
+
+
 def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int:
+    status = _clear_evidence(out)
+    if status != 0:
+        return status
+
     stage = "preflight checkout"
     try:
         with prepare_run(plan_path) as (checkout, plan):
@@ -70,11 +86,18 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
             }
             status = _write_json(out / "preflight.json", evidence)
             if status != 0:
+                stage = "checkout cleanup"
                 return status
             print(f"READY: preflight passed for {plan.commit}")
 
             stage = "step execution"
             result = execute_plan(checkout, plan, step_timeout=step_timeout, run_timeout=run_timeout)
+            status = _write_json(out / "run.json", asdict(result))
+            stage = "checkout cleanup"
+            if status != 0:
+                return status
+            if result.status == FAIL:
+                print(_summary(result), file=sys.stderr)
     except PlanBlocked as error:
         print(f"BLOCKED: preflight: {error}", file=sys.stderr)
         return 2
@@ -82,10 +105,9 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
         print(f"ERROR: {stage}: {error}", file=sys.stderr)
         return 3
 
-    status = _write_json(out / "run.json", asdict(result))
-    if status == 0:
-        print(_summary(result), file=sys.stdout if result.status == PASS else sys.stderr)
-    return status or EXIT_CODES[result.status]
+    if result.status == PASS:
+        print(_summary(result), file=sys.stdout)
+    return EXIT_CODES[result.status]
 
 
 def _summary(result: RunResult) -> str:
@@ -94,8 +116,9 @@ def _summary(result: RunResult) -> str:
 
     step = result.steps[int(result.first_failure["step"]) - 1]
     reasons = {
-        RUN_TIMEOUT: "was not run because the run timed out",
+        RUN_TIMEOUT: "stopped because the run timed out",
         TIMEOUT: "timed out",
+        START_ERROR: "could not be started",
         EXIT_CODE: f"exited with status {step.exit_code}",
     }
     return f"FAIL: {result.readme}:{step.line}: {join_arguments(step.argv)} {reasons[step.cause]}"

@@ -23,6 +23,7 @@ PENDING = "PENDING"
 EXIT_CODE = "exit_code"
 TIMEOUT = "timeout"
 RUN_TIMEOUT = "run_timeout"
+START_ERROR = "start_error"
 DEFAULT_STEP_TIMEOUT = 300
 DEFAULT_RUN_TIMEOUT = 600
 OUTPUT_LIMIT = 64 * 1024
@@ -72,26 +73,37 @@ def execute_plan(
     deadline = time.monotonic() + run_timeout
     cwd = "."
     results: list[StepResult] = []
+    index = 0
     for index, step in enumerate(plan.steps, 1):
         result = StepResult(f"{index:02d}", step.line, step.argv, cwd, PENDING, expected_status=step.expected_status)
         results.append(result)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             result.status, result.cause = FAIL, RUN_TIMEOUT
+            if step.argv[0] == "cd":
+                cwd = _change_directory(cwd, step.argv[1])
             break
         if step.argv[0] == "cd":
             # The planner accepted this path against the tracked tree; it cannot fail here.
             cwd = _change_directory(cwd, step.argv[1])
             result.status = PASS
             continue
-        results[-1] = _run_step(checkout / cwd, step, result, env, timeout=min(step_timeout, remaining))
-        if results[-1].status == FAIL:
+        step_result = _run_step(checkout / cwd, step, result, env, timeout=min(step_timeout, remaining))
+        if step_result.cause == TIMEOUT and remaining < step_timeout:
+            step_result = replace(step_result, cause=RUN_TIMEOUT)
+        results[-1] = step_result
+        if step_result.status == FAIL:
             break
     # Steps after the failure were never attempted; keep them so the report accounts for every line.
-    results.extend(
-        StepResult(f"{later:02d}", step.line, step.argv, cwd, PENDING, expected_status=step.expected_status)
-        for later, step in enumerate(plan.steps[index:], index + 1)
-    )
+    for later, later_step in enumerate(plan.steps[index:], index + 1):
+        results.append(
+            StepResult(
+                f"{later:02d}", later_step.line, later_step.argv, cwd, PENDING,
+                expected_status=later_step.expected_status,
+            )
+        )
+        if later_step.argv[0] == "cd":
+            cwd = _change_directory(cwd, later_step.argv[1])
 
     failure = next((result for result in results if result.status == FAIL), None)
     first_failure = None if failure is None else {
@@ -133,6 +145,12 @@ def _run_step(directory: Path, step: Step, result: StepResult, env: dict[str, st
         return replace(
             result, status=FAIL, cause=TIMEOUT, elapsed_seconds=time.monotonic() - started,
             stdout=stdout, stderr=stderr, output_truncated=truncated,
+        )
+    except OSError as error:
+        _, stderr, truncated = _capture(None, str(error).encode("utf-8"))
+        return replace(
+            result, status=FAIL, cause=START_ERROR, elapsed_seconds=time.monotonic() - started,
+            stderr=stderr, output_truncated=truncated,
         )
     stdout, stderr, truncated = _capture(completed.stdout, completed.stderr)
     return replace(

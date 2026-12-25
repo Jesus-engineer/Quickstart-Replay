@@ -30,6 +30,8 @@ After the preflight records `READY` in `run-base/preflight.json`, the command ru
 FAIL: README.md:7: docker compose up -d --wait --wait-timeout 60 exited with status 1
 ```
 
+Each run removes `run.json` and `preflight.json` left in the output directory by an earlier run. A command that cannot start is recorded as a failure with the cause `start_error`. If the temporary checkout cannot be removed, the exit code is `3` instead of `0` or `1`, and `run.json` keeps the result of the steps.
+
 `--step-timeout` limits each command and `--run-timeout` limits all of them together. The defaults are 300 and 600 seconds. A run passes when its commands exit with status 0; the comparison with the expected HTTP status is not part of this check yet.
 
 The run does not remove what the Quickstart started. It starts the services in a Compose project named `checkout`, which stays running until you remove its containers, network, and built image. Remove them before another run, because the fixture publishes `127.0.0.1:18080`.
