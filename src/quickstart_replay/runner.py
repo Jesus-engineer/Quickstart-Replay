@@ -29,6 +29,7 @@ TIMEOUT = "timeout"
 RUN_TIMEOUT = "run_timeout"
 START_ERROR = "start_error"
 INTERRUPTED = "interrupted"
+INTERNAL_ERROR = "internal_error"
 DEFAULT_STEP_TIMEOUT = 300
 DEFAULT_RUN_TIMEOUT = 600
 OUTPUT_LIMIT = 64 * 1024
@@ -74,24 +75,34 @@ class RunResult:
     cleanup: CleanupResult
 
 
+class RunInterrupted(Exception):
+    """Raised when a termination signal arrives during preflight."""
+
+
 class SignalController:
-    """Capture termination signals during execution and ignore them during cleanup."""
+    """Capture termination signals during preflight/execution and ignore them during cleanup."""
 
     def __init__(self) -> None:
         self.interrupted = threading.Event()
         self.signal_number: int | None = None
-        self._in_cleanup = False
+        self._phase = "preflight"
         self._previous: dict[int, object] = {}
 
+    def enter_execution(self) -> None:
+        self._phase = "execution"
+
     def enter_cleanup(self) -> None:
-        self._in_cleanup = True
+        self._phase = "cleanup"
 
     def _handle(self, signum: int, _frame: object) -> None:
-        if self._in_cleanup:
+        if self._phase == "cleanup":
             return
         if self.signal_number is None:
             self.signal_number = signum
         self.interrupted.set()
+        if self._phase == "preflight":
+            self._phase = "cleanup"
+            raise RunInterrupted(signum)
 
     def __enter__(self) -> "SignalController":
         for sig in HANDLED_SIGNALS:
@@ -161,11 +172,22 @@ def execute_plan(
             cwd = _change_directory(cwd, step.argv[1])
             result.status = PASS
             continue
-        if stop_event is None:
-            step_result = _run_step(checkout / cwd, step, result, env, timeout=min(step_timeout, remaining))
-        else:
-            step_result = _run_step(
-                checkout / cwd, step, result, env, timeout=min(step_timeout, remaining), stop_event=stop_event,
+        try:
+            if stop_event is None:
+                step_result = _run_step(checkout / cwd, step, result, env, timeout=min(step_timeout, remaining))
+            else:
+                step_result = _run_step(
+                    checkout / cwd, step, result, env, timeout=min(step_timeout, remaining), stop_event=stop_event,
+                )
+        except Exception as error:
+            _, stderr, truncated = _capture(None, str(error).encode("utf-8"))
+            step_result = replace(
+                result,
+                status=ERROR,
+                exit_code=None,
+                cause=INTERNAL_ERROR,
+                stderr=stderr,
+                output_truncated=truncated,
             )
         if step_result.cause == TIMEOUT and remaining < step_timeout:
             step_result = replace(step_result, cause=RUN_TIMEOUT)

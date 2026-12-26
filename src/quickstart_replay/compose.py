@@ -2,6 +2,9 @@
 
 import os
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -72,6 +75,7 @@ def cleanup_compose_project(
     run_down: bool,
     down_timeout: float = CLEANUP_DOWN_TIMEOUT,
     inspect_timeout: float = CLEANUP_INSPECT_TIMEOUT,
+    checkout: Path | None = None,
 ) -> CleanupResult:
     """Tear down and verify Docker Compose resources labeled for this run's project."""
     if not run_down:
@@ -83,30 +87,58 @@ def cleanup_compose_project(
         )
 
     errors: list[str] = []
-    with TemporaryDirectory(prefix="quickstart-replay-cleanup-") as empty_dir:
-        workdir = Path(empty_dir)
+    with _cleanup_workdir(checkout, errors) as workdir:
         down_error, benign_no_config = _run_compose_down(project, workdir, env, down_timeout)
+        if down_error is not None and not benign_no_config:
+            errors.append(down_error)
+
         remaining, inspect_errors = _inspect_remaining(project, workdir, env, inspect_timeout)
 
         if has_remaining(remaining):
             retry_error, retry_benign = _run_compose_down(project, workdir, env, down_timeout)
-            remaining, inspect_errors = _inspect_remaining(project, workdir, env, inspect_timeout)
             if retry_error is not None and not retry_benign:
                 errors.append(retry_error)
-            elif down_error is not None and not benign_no_config:
-                errors.append(down_error)
-        elif down_error is not None and not benign_no_config:
-            errors.append(down_error)
+            remaining, inspect_errors = _inspect_remaining(project, workdir, env, inspect_timeout)
 
         errors.extend(inspect_errors)
 
-    incomplete = has_remaining(remaining) or bool(errors)
+    incomplete = has_remaining(remaining) or bool(inspect_errors)
     return CleanupResult(
         status=CLEANUP_INCOMPLETE if incomplete else CLEANUP_COMPLETE,
         project=project,
         remaining=remaining,
         errors=errors,
     )
+
+
+@contextmanager
+def _cleanup_workdir(checkout: Path | None, errors: list[str]) -> Iterator[Path]:
+    try:
+        temporary = TemporaryDirectory(prefix="quickstart-replay-cleanup-")
+    except OSError as error:
+        errors.append(f"could not create cleanup directory: {error}")
+        yield _fallback_cleanup_dir(checkout)
+        return
+
+    with temporary as empty_dir:
+        yield Path(empty_dir)
+
+
+def _fallback_cleanup_dir(checkout: Path | None) -> Path:
+    excluded = checkout.resolve() if checkout is not None else None
+    candidates = [
+        Path(tempfile.gettempdir()),
+        Path(os.path.abspath(os.sep)),
+        Path.cwd(),
+    ]
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        resolved = candidate.resolve()
+        if excluded is not None and (resolved == excluded or excluded in resolved.parents):
+            continue
+        return candidate
+    return Path(os.path.abspath(os.sep))
 
 
 def _run_compose_down(

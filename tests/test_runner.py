@@ -491,5 +491,72 @@ class ProcessTests(unittest.TestCase):
         self.assertLess(elapsed, 4.0)
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX signal process-group semantics required")
+class PreflightSignalTests(RepositoryTestCase):
+    """Real CLI preflight signal test on POSIX with Git (kept outside ProcessTests)."""
+
+    def test_sigint_to_process_group_during_git_clone_exits_3_without_blocked_or_run_json(self):
+        temporary = tempfile.TemporaryDirectory(prefix="qr-sig-preflight-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        out = root / "out"
+        tmp_root = root / "tmp"
+        tmp_root.mkdir()
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        marker = root / "git-clone-started"
+        plan_path = root / "plan.json"
+        plan_path.write_text(json.dumps(asdict(self.plan())), encoding="utf-8")
+
+        real_git = subprocess.check_output(["which", "git"], text=True).strip()
+        git_wrapper = bin_dir / "git"
+        git_wrapper.write_text(
+            "#!/bin/sh\n"
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = "clone" ]; then\n'
+            f'    printf started > "{marker}"\n'
+            "    sleep 30\n"
+            "    exit 130\n"
+            "  fi\n"
+            "done\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        git_wrapper.chmod(0o755)
+        for tool in ("curl", "docker"):
+            stub = bin_dir / tool
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+
+        env = os.environ.copy()
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = src if not env.get("PYTHONPATH") else f"{src}{os.pathsep}{env['PYTHONPATH']}"
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        env["TMPDIR"] = str(tmp_root)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "quickstart_replay.cli", "run", "--plan", str(plan_path), "--out", str(out)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not marker.exists():
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "git clone did not start in time")
+            os.killpg(proc.pid, signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=15)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+
+        self.assertEqual(proc.returncode, 3, f"stdout={stdout!r} stderr={stderr!r}")
+        self.assertIn("ERROR:", stderr)
+        self.assertNotIn("BLOCKED:", stderr)
+        self.assertFalse((out / "run.json").exists())
+        leftover_dirs = [p for p in tmp_root.iterdir() if p.name.startswith("quickstart-replay-")]
+        self.assertEqual(leftover_dirs, [])
+
+
 if __name__ == "__main__":
     unittest.main()

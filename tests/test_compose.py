@@ -5,7 +5,7 @@ import signal
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -179,6 +179,65 @@ class ComposeUnitTests(unittest.TestCase):
 
         self.assertEqual(result.status, CLEANUP_COMPLETE)
         self.assertEqual(result.errors, [])
+
+    def test_first_down_fails_and_second_clears_everything_is_complete_with_recorded_error(self):
+        down_calls = 0
+        ps_calls = 0
+
+        def fake_run(argv, workdir, env, timeout):
+            nonlocal down_calls, ps_calls
+            if argv[:2] == ["docker", "compose"]:
+                down_calls += 1
+                if down_calls == 1:
+                    return SimpleNamespace(returncode=1, stdout=b"", stderr=b"transient daemon hiccup")
+                return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+            if argv[:2] == ["docker", "ps"]:
+                ps_calls += 1
+                if ps_calls == 1:
+                    return SimpleNamespace(returncode=0, stdout=b"cid-retry\n", stderr=b"")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            result = cleanup_compose_project("quickstart-replay-recovered", {"PATH": "/usr/bin"}, run_down=True)
+
+        self.assertEqual(down_calls, 2)
+        self.assertEqual(result.status, CLEANUP_COMPLETE)
+        self.assertEqual(result.remaining, {"containers": [], "networks": [], "volumes": [], "images": [], "checkout": []})
+        self.assertTrue(any("transient daemon hiccup" in err for err in result.errors))
+
+    def test_down_error_with_verified_zero_remaining_is_complete_with_recorded_error(self):
+        def fake_run(argv, workdir, env, timeout):
+            if argv[:2] == ["docker", "compose"]:
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=b"down returned error")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            result = cleanup_compose_project("quickstart-replay-downerr", {"PATH": "/usr/bin"}, run_down=True)
+
+        self.assertEqual(result.status, CLEANUP_COMPLETE)
+        self.assertTrue(any("down returned error" in err for err in result.errors))
+
+    def test_cleanup_falls_back_to_existing_dir_when_empty_dir_creation_fails(self):
+        seen_dirs = []
+
+        def fake_run(argv, workdir, env, timeout):
+            seen_dirs.append(Path(workdir))
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        checkout_dir = Path(tempfile.gettempdir()) / "fake-checkout-dir"
+        with patch("quickstart_replay.compose.TemporaryDirectory", side_effect=OSError("No space left on device")), patch(
+            "quickstart_replay.compose._run_isolated", side_effect=fake_run,
+        ):
+            result = cleanup_compose_project(
+                "quickstart-replay-nodir", {"PATH": "/usr/bin"}, run_down=True, checkout=checkout_dir,
+            )
+
+        self.assertEqual(result.status, CLEANUP_COMPLETE)
+        self.assertTrue(seen_dirs)
+        for used in seen_dirs:
+            self.assertTrue(used.is_dir())
+            self.assertNotEqual(used.resolve(), checkout_dir.resolve())
+        self.assertTrue(any("No space left on device" in err for err in result.errors))
 
 
 class ComposeRunIntegrationUnitTests(PreflightTestCase):
@@ -427,6 +486,182 @@ class ComposeRunIntegrationUnitTests(PreflightTestCase):
         self.assertEqual(status, 1)
         self.assertEqual(self.read_json("run.json")["first_failure"]["cause"], RUN_TIMEOUT)
         self.assertTrue(any(cmd[:2] == ["docker", "compose"] for cmd, _ in self.docker_cleanup_calls))
+
+    def test_error_preparing_cleanup_still_runs_down_before_deleting_checkout(self):
+        events = []
+        self.on_cleanup_down = lambda argv, options: events.append("compose_down")
+
+        class TrackingTempDir(tempfile.TemporaryDirectory):
+            def __exit__(self, exc, value, tb):
+                events.append("delete_checkout")
+                return super().__exit__(exc, value, tb)
+
+        with patch("quickstart_replay.compose.TemporaryDirectory", side_effect=OSError("disk full")), patch(
+            "quickstart_replay.runner.TemporaryDirectory", TrackingTempDir,
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 0)
+        self.assertEqual(events, ["compose_down", "delete_checkout"])
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+        self.assertTrue(any("disk full" in err for err in run_data["cleanup"]["errors"]))
+
+    def test_internal_error_starting_step_after_up_runs_down_before_deleting_checkout(self):
+        events = []
+        self.on_cleanup_down = lambda argv, options: events.append("compose_down")
+
+        class TrackingTempDir(tempfile.TemporaryDirectory):
+            def __exit__(self, exc, value, tb):
+                events.append("delete_checkout")
+                return super().__exit__(exc, value, tb)
+
+        real_temp_file = tempfile.TemporaryFile
+        calls = 0
+
+        def fail_on_curl_temp_file(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            # Step 2 (compose up) opens 2 temp files; fail on step 3 (curl).
+            if calls >= 3:
+                raise OSError("No space left on device")
+            return real_temp_file(*args, **kwargs)
+
+        with patch("quickstart_replay.runner.TemporaryFile", side_effect=fail_on_curl_temp_file), patch(
+            "quickstart_replay.runner.TemporaryDirectory", TrackingTempDir,
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(events, ["compose_down", "delete_checkout"])
+        self.assertIn("ERROR:", errors)
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], ERROR)
+        self.assertIsNone(run_data["first_failure"])
+        self.assertEqual(run_data["steps"][0]["status"], PASS)
+        self.assertEqual(run_data["steps"][1]["status"], PASS)
+        self.assertEqual(run_data["steps"][2]["status"], ERROR)
+        self.assertEqual(run_data["steps"][2]["cause"], "internal_error")
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+
+    def test_unexpected_exception_during_step_runs_down_before_deleting_checkout(self):
+        events = []
+        self.on_cleanup_down = lambda argv, options: events.append("compose_down")
+
+        class TrackingTempDir(tempfile.TemporaryDirectory):
+            def __exit__(self, exc, value, tb):
+                events.append("delete_checkout")
+                return super().__exit__(exc, value, tb)
+
+        import quickstart_replay.runner as runner_module
+        real_run_step = runner_module._run_step
+
+        def boom_on_curl(directory, step, result, env, timeout, **kwargs):
+            if step.argv[0] == "curl":
+                raise RuntimeError("unexpected runner crash")
+            return real_run_step(directory, step, result, env, timeout, **kwargs)
+
+        with patch("quickstart_replay.runner._run_step", side_effect=boom_on_curl), patch(
+            "quickstart_replay.runner.TemporaryDirectory", TrackingTempDir,
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(events, ["compose_down", "delete_checkout"])
+        self.assertIn("ERROR:", errors)
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], ERROR)
+        self.assertIsNone(run_data["first_failure"])
+        self.assertEqual(run_data["steps"][1]["status"], PASS)
+        self.assertEqual(run_data["steps"][2]["status"], ERROR)
+        self.assertEqual(run_data["steps"][2]["cause"], "internal_error")
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+
+    def test_run_json_write_failure_still_runs_down_before_deleting_checkout_and_exits_3(self):
+        events = []
+        self.on_cleanup_down = lambda argv, options: events.append("compose_down")
+
+        class TrackingTempDir(tempfile.TemporaryDirectory):
+            def __exit__(self, exc, value, tb):
+                events.append("delete_checkout")
+                return super().__exit__(exc, value, tb)
+
+        import quickstart_replay.cli as cli_module
+        real_write_json = cli_module._write_json
+
+        def fail_run_json(path, payload):
+            if path.name == "run.json":
+                raise OSError("disk full writing run.json")
+            return real_write_json(path, payload)
+
+        with patch("quickstart_replay.cli._write_json", side_effect=fail_run_json), patch(
+            "quickstart_replay.runner.TemporaryDirectory", TrackingTempDir,
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(events, ["compose_down", "delete_checkout"])
+        self.assertIn("ERROR:", errors)
+
+    def test_recovered_down_error_does_not_change_pass_exit_code(self):
+        self.cleanup_down_result = SimpleNamespace(returncode=1, stdout=b"", stderr=b"recoverable down error")
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 0)
+        self.assertIn("PASS:", output)
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+        self.assertTrue(any("recoverable down error" in err for err in run_data["cleanup"]["errors"]))
+
+    def test_signal_during_preflight_exits_3_error_without_blocked_or_run_json(self):
+        from quickstart_replay.plan import PlanBlocked
+
+        def interrupt_during_checkout(source, commit, checkout, env):
+            signal.raise_signal(signal.SIGINT)
+            raise PlanBlocked("Git clone failed: interrupted")
+
+        with patch("quickstart_replay.runner._checkout_commit", side_effect=interrupt_during_checkout):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertIn("ERROR:", errors)
+        self.assertNotIn("BLOCKED:", errors)
+        self.assertFalse((self.out / "run.json").exists())
+        self.assertEqual(self.step_calls, [])
+
+    def test_all_compose_down_calls_isolate_project_without_file_flags_or_compose_file_env(self):
+        for mode, temp_dir_error in (("normal", None), ("fallback", OSError("disk full"))):
+            with self.subTest(mode=mode):
+                down_calls = []
+
+                def record_down(argv, options):
+                    down_calls.append((list(argv), dict(options["env"])))
+                    self.cleanup_remaining_stdout["ps"] = b"cid-1\n" if len(down_calls) == 1 else b""
+
+                self.on_cleanup_down = record_down
+                self.cleanup_remaining_stdout["ps"] = b""
+
+                with ExitStack() as stack:
+                    stack.enter_context(patch.dict(os.environ, {"COMPOSE_FILE": "/tmp/external-compose.yaml"}))
+                    if temp_dir_error is not None:
+                        stack.enter_context(
+                            patch("quickstart_replay.compose.TemporaryDirectory", side_effect=temp_dir_error),
+                        )
+                    status, output, errors = self.run_cli()
+
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(len(down_calls), 2)
+                project = self.read_json("run.json")["compose_project"]
+                for argv, env in down_calls:
+                    self.assertIn("-p", argv)
+                    p_index = argv.index("-p")
+                    self.assertLess(p_index + 1, len(argv))
+                    self.assertEqual(argv[p_index + 1], project)
+                    self.assertNotIn("-f", argv)
+                    self.assertNotIn("--file", argv)
+                    self.assertFalse(any(arg.startswith("--file=") for arg in argv))
+                    self.assertNotIn("COMPOSE_FILE", env)
 
 
 if __name__ == "__main__":

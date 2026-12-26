@@ -23,11 +23,13 @@ from .runner import (
     ERROR,
     EXIT_CODE,
     FAIL,
+    INTERNAL_ERROR,
     INTERRUPTED,
     PASS,
     RUN_TIMEOUT,
     START_ERROR,
     TIMEOUT,
+    RunInterrupted,
     RunResult,
     SignalController,
     _tool_environment,
@@ -99,12 +101,16 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
     project = compose_project_name(run_id)
     stage = "preflight checkout"
     result: RunResult | None = None
+    cleanup: CleanupResult | None = None
     checkout_path: Path | None = None
     write_status = 0
+    internal_error: str | None = None
 
     with SignalController() as signals:
         try:
             with prepare_run(plan_path) as (checkout, plan):
+                if signals.interrupted.is_set():
+                    raise RunInterrupted(signals.signal_number or 0)
                 checkout_path = checkout
                 evidence = {
                     "schema_version": 1,
@@ -117,61 +123,76 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
                     "readme": plan.readme,
                     "readme_sha256": plan.readme_sha256,
                 }
-                status = _write_json(out / "preflight.json", evidence)
+                status = _safe_write_json(out / "preflight.json", evidence)
                 if status != 0:
                     stage = "checkout cleanup"
                     return status
                 print(f"READY: preflight passed for {plan.commit} (project {project})")
 
                 stage = "step execution"
-                result = execute_plan(
-                    checkout, plan, step_timeout=step_timeout, run_timeout=run_timeout,
-                    run_id=run_id, compose_project=project, stop_event=signals.interrupted,
-                )
-                write_status = _write_json(out / "run.json", asdict(result))
-                if result.status == FAIL:
-                    print(_summary(result), file=sys.stderr)
-
-                signals.enter_cleanup()
-                cleanup = cleanup_compose_project(
-                    project, _tool_environment(), run_down=attempted_compose_up(result),
-                )
-                result = replace(result, cleanup=cleanup)
-                update_status = _write_json(out / "run.json", asdict(result))
-                if update_status != 0:
-                    write_status = update_status
-                stage = "checkout cleanup"
+                signals.enter_execution()
+                try:
+                    result = execute_plan(
+                        checkout, plan, step_timeout=step_timeout, run_timeout=run_timeout,
+                        run_id=run_id, compose_project=project, stop_event=signals.interrupted,
+                    )
+                    write_status = _safe_write_json(out / "run.json", asdict(result))
+                    if result.status == FAIL:
+                        print(_summary(result), file=sys.stderr)
+                except Exception as error:
+                    internal_error = f"{stage}: {error}"
+                finally:
+                    signals.enter_cleanup()
+                    run_down = True if result is None else attempted_compose_up(result)
+                    cleanup = cleanup_compose_project(
+                        project, _tool_environment(), run_down=run_down, checkout=checkout,
+                    )
+                    if result is not None:
+                        result = replace(result, cleanup=cleanup)
+                        update_status = _safe_write_json(out / "run.json", asdict(result))
+                        if update_status != 0:
+                            write_status = update_status
+                    stage = "checkout cleanup"
+        except RunInterrupted:
+            print("ERROR: preflight was interrupted", file=sys.stderr)
+            return 3
         except PlanBlocked as error:
+            if signals.interrupted.is_set():
+                print("ERROR: preflight was interrupted", file=sys.stderr)
+                return 3
             print(f"BLOCKED: preflight: {error}", file=sys.stderr)
             return 2
         except OSError as error:
-            if result is not None and stage == "checkout cleanup":
-                remaining = {kind: list(items) for kind, items in result.cleanup.remaining.items()}
+            if stage == "checkout cleanup" and cleanup is not None:
+                remaining = {kind: list(items) for kind, items in cleanup.remaining.items()}
                 if checkout_path is not None:
                     remaining.setdefault("checkout", []).append(str(checkout_path))
-                errors = [*result.cleanup.errors, f"checkout cleanup: {error}"]
-                updated_cleanup = CleanupResult(
+                errors = [*cleanup.errors, f"checkout cleanup: {error}"]
+                cleanup = CleanupResult(
                     status=CLEANUP_INCOMPLETE,
-                    project=result.compose_project,
+                    project=project,
                     remaining=remaining,
                     errors=errors,
                 )
-                result = replace(result, cleanup=updated_cleanup)
-                update_status = _write_json(out / "run.json", asdict(result))
-                if update_status != 0:
-                    write_status = update_status
+                if result is not None:
+                    result = replace(result, cleanup=cleanup)
+                    update_status = _safe_write_json(out / "run.json", asdict(result))
+                    if update_status != 0:
+                        write_status = update_status
             else:
                 print(f"ERROR: {stage}: {error}", file=sys.stderr)
                 return 3
 
-    assert result is not None
-    if result.status == ERROR:
+    if internal_error is not None:
+        print(f"ERROR: {internal_error}", file=sys.stderr)
+    if result is not None and result.status == ERROR:
         print(_summary(result), file=sys.stderr)
-    if result.cleanup.status != CLEANUP_COMPLETE:
-        print(_cleanup_error_summary(result.cleanup), file=sys.stderr)
+    if cleanup is not None and cleanup.status != CLEANUP_COMPLETE:
+        print(_cleanup_error_summary(cleanup), file=sys.stderr)
         return 3
-    if write_status != 0:
-        return write_status
+    if internal_error is not None or write_status != 0:
+        return 3
+    assert result is not None
     if result.status == PASS:
         print(_summary(result), file=sys.stdout)
     return EXIT_CODES[result.status]
@@ -181,10 +202,16 @@ def _summary(result: RunResult) -> str:
     if result.status == PASS:
         return f"PASS: {len(result.steps)} steps completed for {result.commit}"
     if result.status == ERROR:
-        interrupted = next((step for step in result.steps if step.cause == INTERRUPTED), None)
-        if interrupted is not None:
-            return f"ERROR: {result.readme}:{interrupted.line}: {join_arguments(interrupted.argv)} was interrupted"
-        return f"ERROR: run interrupted for {result.commit}"
+        error_step = next((step for step in result.steps if step.status == ERROR), None)
+        if error_step is not None and error_step.cause == INTERRUPTED:
+            return f"ERROR: {result.readme}:{error_step.line}: {join_arguments(error_step.argv)} was interrupted"
+        if error_step is not None and error_step.cause == INTERNAL_ERROR:
+            detail = error_step.stderr.strip() or "internal error"
+            return (
+                f"ERROR: {result.readme}:{error_step.line}: "
+                f"{join_arguments(error_step.argv)} failed due to an internal error: {detail}"
+            )
+        return f"ERROR: run failed for {result.commit}"
 
     step = result.steps[int(result.first_failure["step"]) - 1]
     reasons = {
@@ -209,6 +236,14 @@ def _cleanup_error_summary(cleanup: CleanupResult) -> str:
         parts.append(f"errors: {'; '.join(cleanup.errors)}")
     parts.append(f"recovery: {recovery_command(cleanup.project)}")
     return "; ".join(parts)
+
+
+def _safe_write_json(path: Path, payload: dict) -> int:
+    try:
+        return _write_json(path, payload)
+    except Exception as error:
+        print(f"ERROR: could not write {path}: {error}", file=sys.stderr)
+        return 3
 
 
 def _write_json(path: Path, payload: dict) -> int:

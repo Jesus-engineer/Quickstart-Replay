@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -88,9 +89,18 @@ class LinuxComposeIntegrationTests(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
 
-    def _commit_fixture(self, *, readme: str, compose_yaml: str, include_env_example: bool = True):
+    def _commit_fixture(
+        self,
+        *,
+        readme: str,
+        compose_yaml: str,
+        include_env_example: bool = True,
+        dockerfile: str | None = None,
+    ):
         (self.repo / "README.md").write_text(readme, encoding="utf-8")
         (self.repo / "demo" / "compose.yaml").write_text(compose_yaml, encoding="utf-8")
+        if dockerfile is not None:
+            (self.repo / "demo" / "Dockerfile").write_text(dockerfile, encoding="utf-8")
         if include_env_example:
             (self.repo / "demo" / ".env.example").write_text("GREETING=ok\n", encoding="utf-8")
         self._git("add", "--", "README.md", "demo")
@@ -130,12 +140,18 @@ class LinuxComposeIntegrationTests(unittest.TestCase):
         self.assertEqual(_docker_labeled_resources(self.other_project), self.other_before)
 
     def test_pass_isolates_and_cleans_up(self):
+        dockerfile = (
+            "FROM busybox:1.36\n"
+            "RUN mkdir -p /www && echo ok > /www/health\n"
+        )
         compose_yaml = (
             "services:\n"
             "  web:\n"
-            "    image: busybox:1.36\n"
+            "    build: .\n"
             "    env_file: .env\n"
-            '    command: ["sh", "-c", "mkdir -p /www && echo ok > /www/health && exec httpd -f -p 8000 -h /www"]\n'
+            '    command: ["sh", "-c", "sleep 2 && exec httpd -f -p 8000 -h /www"]\n'
+            "    volumes:\n"
+            "      - appdata:/data\n"
             "    ports:\n"
             f'      - "127.0.0.1:{self.port}:8000"\n'
             "    healthcheck:\n"
@@ -143,31 +159,74 @@ class LinuxComposeIntegrationTests(unittest.TestCase):
             "      interval: 1s\n"
             "      timeout: 2s\n"
             "      retries: 15\n"
+            "volumes:\n"
+            "  appdata:\n"
         )
         readme = (
             "## Quickstart (Linux)\n\n```bash\n"
             "cd demo\n"
             "cp .env.example .env\n"
-            "docker compose up -d --wait --wait-timeout 30\n"
+            "docker compose up -d --build --wait --wait-timeout 30\n"
             f"curl --fail --silent --show-error http://127.0.0.1:{self.port}/health\n"
             "```\n"
         )
-        self._commit_fixture(readme=readme, compose_yaml=compose_yaml)
+        self._commit_fixture(readme=readme, compose_yaml=compose_yaml, dockerfile=dockerfile)
         self._build_plan()
         before_status = self._git("status", "--porcelain")
 
-        completed = subprocess.run(
-            [
-                sys.executable, "-m", "quickstart_replay.cli", "run",
-                "--plan", str(self.plan_path), "--out", str(self.out),
-            ],
-            env=self._cli_env(), capture_output=True, text=True, check=False, timeout=120,
-        )
+        observed = {"image": False, "volume": False}
+        stop_watch = threading.Event()
+
+        def watch_resources():
+            project = None
+            while not stop_watch.is_set():
+                preflight_file = self.out / "preflight.json"
+                if project is None and preflight_file.exists():
+                    try:
+                        project = json.loads(preflight_file.read_text(encoding="utf-8"))["compose_project"]
+                    except (OSError, ValueError, KeyError):
+                        pass
+                if project is not None:
+                    image_out = subprocess.run(
+                        ["docker", "image", "ls", "-q", f"{project}-web"],
+                        capture_output=True, text=True, check=False, timeout=10,
+                    ).stdout.strip()
+                    if image_out:
+                        observed["image"] = True
+                    volumes = _docker_labeled_resources(project)["volumes"]
+                    if volumes:
+                        observed["volume"] = True
+                    if observed["image"] and observed["volume"]:
+                        return
+                time.sleep(0.1)
+
+        watcher = threading.Thread(target=watch_resources, daemon=True)
+        watcher.start()
+        try:
+            completed = subprocess.run(
+                [
+                    sys.executable, "-m", "quickstart_replay.cli", "run",
+                    "--plan", str(self.plan_path), "--out", str(self.out),
+                ],
+                env=self._cli_env(), capture_output=True, text=True, check=False, timeout=120,
+            )
+        finally:
+            stop_watch.set()
+            watcher.join(timeout=5)
+
         self.assertEqual(completed.returncode, 0, completed.stderr)
         run_data = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+        project = run_data["compose_project"]
         self.assertEqual(run_data["status"], "PASS")
         self.assertEqual(run_data["cleanup"]["status"], "complete")
-        self._assert_clean_after_run(run_data["compose_project"], before_status)
+        self.assertTrue(observed["image"], "built image was not observed during the run")
+        self.assertTrue(observed["volume"], "named volume was not observed during the run")
+        remaining_image = subprocess.run(
+            ["docker", "image", "ls", "-q", f"{project}-web"],
+            capture_output=True, text=True, check=True, timeout=15,
+        ).stdout.strip()
+        self.assertEqual(remaining_image, "", f"built image {project}-web was not removed")
+        self._assert_clean_after_run(project, before_status)
 
     def test_missing_env_is_normal_fail_and_cleans_up(self):
         compose_yaml = (
