@@ -3,18 +3,41 @@
 import argparse
 import json
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from shlex import join as join_arguments
 from tempfile import NamedTemporaryFile
 
+from .compose import (
+    CLEANUP_COMPLETE,
+    CLEANUP_INCOMPLETE,
+    CleanupResult,
+    cleanup_compose_project,
+    compose_project_name,
+    recovery_command,
+)
 from .plan import PlanBlocked, build_plan
 from .runner import (
-    DEFAULT_RUN_TIMEOUT, DEFAULT_STEP_TIMEOUT, EXIT_CODE, FAIL, PASS, RUN_TIMEOUT, START_ERROR, TIMEOUT, RunResult,
-    execute_plan, prepare_run,
+    DEFAULT_RUN_TIMEOUT,
+    DEFAULT_STEP_TIMEOUT,
+    ERROR,
+    EXIT_CODE,
+    FAIL,
+    INTERRUPTED,
+    PASS,
+    RUN_TIMEOUT,
+    START_ERROR,
+    TIMEOUT,
+    RunResult,
+    SignalController,
+    _tool_environment,
+    attempted_compose_up,
+    execute_plan,
+    new_run_id,
+    prepare_run,
 )
 
-EXIT_CODES = {PASS: 0, FAIL: 1}
+EXIT_CODES = {PASS: 0, FAIL: 1, ERROR: 3}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -72,39 +95,83 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
     if status != 0:
         return status
 
+    run_id = new_run_id()
+    project = compose_project_name(run_id)
     stage = "preflight checkout"
-    try:
-        with prepare_run(plan_path) as (checkout, plan):
-            evidence = {
-                "schema_version": 1,
-                "stage": "preflight",
-                "status": "READY",
-                "commit": plan.commit,
-                "profile": plan.profile,
-                "readme": plan.readme,
-                "readme_sha256": plan.readme_sha256,
-            }
-            status = _write_json(out / "preflight.json", evidence)
-            if status != 0:
+    result: RunResult | None = None
+    checkout_path: Path | None = None
+    write_status = 0
+
+    with SignalController() as signals:
+        try:
+            with prepare_run(plan_path) as (checkout, plan):
+                checkout_path = checkout
+                evidence = {
+                    "schema_version": 1,
+                    "stage": "preflight",
+                    "status": "READY",
+                    "run_id": run_id,
+                    "compose_project": project,
+                    "commit": plan.commit,
+                    "profile": plan.profile,
+                    "readme": plan.readme,
+                    "readme_sha256": plan.readme_sha256,
+                }
+                status = _write_json(out / "preflight.json", evidence)
+                if status != 0:
+                    stage = "checkout cleanup"
+                    return status
+                print(f"READY: preflight passed for {plan.commit} (project {project})")
+
+                stage = "step execution"
+                result = execute_plan(
+                    checkout, plan, step_timeout=step_timeout, run_timeout=run_timeout,
+                    run_id=run_id, compose_project=project, stop_event=signals.interrupted,
+                )
+                write_status = _write_json(out / "run.json", asdict(result))
+                if result.status == FAIL:
+                    print(_summary(result), file=sys.stderr)
+
+                signals.enter_cleanup()
+                cleanup = cleanup_compose_project(
+                    project, _tool_environment(), run_down=attempted_compose_up(result),
+                )
+                result = replace(result, cleanup=cleanup)
+                update_status = _write_json(out / "run.json", asdict(result))
+                if update_status != 0:
+                    write_status = update_status
                 stage = "checkout cleanup"
-                return status
-            print(f"READY: preflight passed for {plan.commit}")
+        except PlanBlocked as error:
+            print(f"BLOCKED: preflight: {error}", file=sys.stderr)
+            return 2
+        except OSError as error:
+            if result is not None and stage == "checkout cleanup":
+                remaining = {kind: list(items) for kind, items in result.cleanup.remaining.items()}
+                if checkout_path is not None:
+                    remaining.setdefault("checkout", []).append(str(checkout_path))
+                errors = [*result.cleanup.errors, f"checkout cleanup: {error}"]
+                updated_cleanup = CleanupResult(
+                    status=CLEANUP_INCOMPLETE,
+                    project=result.compose_project,
+                    remaining=remaining,
+                    errors=errors,
+                )
+                result = replace(result, cleanup=updated_cleanup)
+                update_status = _write_json(out / "run.json", asdict(result))
+                if update_status != 0:
+                    write_status = update_status
+            else:
+                print(f"ERROR: {stage}: {error}", file=sys.stderr)
+                return 3
 
-            stage = "step execution"
-            result = execute_plan(checkout, plan, step_timeout=step_timeout, run_timeout=run_timeout)
-            status = _write_json(out / "run.json", asdict(result))
-            stage = "checkout cleanup"
-            if status != 0:
-                return status
-            if result.status == FAIL:
-                print(_summary(result), file=sys.stderr)
-    except PlanBlocked as error:
-        print(f"BLOCKED: preflight: {error}", file=sys.stderr)
-        return 2
-    except OSError as error:
-        print(f"ERROR: {stage}: {error}", file=sys.stderr)
+    assert result is not None
+    if result.status == ERROR:
+        print(_summary(result), file=sys.stderr)
+    if result.cleanup.status != CLEANUP_COMPLETE:
+        print(_cleanup_error_summary(result.cleanup), file=sys.stderr)
         return 3
-
+    if write_status != 0:
+        return write_status
     if result.status == PASS:
         print(_summary(result), file=sys.stdout)
     return EXIT_CODES[result.status]
@@ -113,6 +180,11 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
 def _summary(result: RunResult) -> str:
     if result.status == PASS:
         return f"PASS: {len(result.steps)} steps completed for {result.commit}"
+    if result.status == ERROR:
+        interrupted = next((step for step in result.steps if step.cause == INTERRUPTED), None)
+        if interrupted is not None:
+            return f"ERROR: {result.readme}:{interrupted.line}: {join_arguments(interrupted.argv)} was interrupted"
+        return f"ERROR: run interrupted for {result.commit}"
 
     step = result.steps[int(result.first_failure["step"]) - 1]
     reasons = {
@@ -122,6 +194,21 @@ def _summary(result: RunResult) -> str:
         EXIT_CODE: f"exited with status {step.exit_code}",
     }
     return f"FAIL: {result.readme}:{step.line}: {join_arguments(step.argv)} {reasons[step.cause]}"
+
+
+def _cleanup_error_summary(cleanup: CleanupResult) -> str:
+    parts = [f"ERROR: cleanup incomplete for project {cleanup.project}"]
+    remaining_parts = [
+        f"{kind}={', '.join(items)}"
+        for kind, items in cleanup.remaining.items()
+        if items
+    ]
+    if remaining_parts:
+        parts.append(f"remaining: {'; '.join(remaining_parts)}")
+    if cleanup.errors:
+        parts.append(f"errors: {'; '.join(cleanup.errors)}")
+    parts.append(f"recovery: {recovery_command(cleanup.project)}")
+    return "; ".join(parts)
 
 
 def _write_json(path: Path, payload: dict) -> int:

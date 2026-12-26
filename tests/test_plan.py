@@ -198,7 +198,11 @@ class PreflightTests(PreflightTestCase):
         self.save(asdict(plan))
         # Later tests cover execution; here every Quickstart command is assumed to succeed.
         steps = patch("quickstart_replay.runner._run_step", side_effect=lambda *args, **options: replace(args[2], status="PASS"))
-        with steps, redirect_stdout(io.StringIO()) as output:
+        cleanup = patch(
+            "quickstart_replay.compose._run_isolated",
+            return_value=SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+        )
+        with steps, cleanup, redirect_stdout(io.StringIO()) as output:
             status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
 
         self.assertEqual(status, 0)

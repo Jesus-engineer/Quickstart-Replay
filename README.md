@@ -22,19 +22,19 @@ On Linux with Git, curl, Docker, and the Docker Compose plugin, run a plan gener
 quickstart-replay run --plan plan.json --out run-base
 ```
 
-The command starts with the preflight. It checks out the pinned commit in a temporary clone and compares the README digest and command list. An invalid plan, an unsupported host, or a missing prerequisite produces `BLOCKED` with exit code 2 before any Quickstart command starts.
+Before preflight starts, each run generates a unique `run_id` and derives its own Compose project name (`quickstart-replay-<run_id>`). The command starts with the preflight: it checks out the pinned commit in a temporary clone and compares the README digest and command list. An invalid plan, an unsupported host, or a missing prerequisite produces `BLOCKED` with exit code 2 before any Quickstart command starts.
 
-After the preflight records `READY` in `run-base/preflight.json`, the command runs the documented steps in order inside the temporary checkout. It stops at the first command that fails or times out, records the later steps as `PENDING`, and writes `run.json` to the same directory. Each step keeps its README line, working directory, exit code or timeout cause, elapsed time, and the first 64 KiB of each output stream. The exit code is `0` when every command succeeds and `1` after a failure:
+After the preflight records `READY` along with `run_id` and `compose_project` in `run-base/preflight.json`, the CLI prints the project name before the first step and runs the documented commands in order inside the temporary checkout with `COMPOSE_PROJECT_NAME` set (without altering each command's recorded `argv`). It stops at the first command that fails, times out, or is interrupted, records later steps as `PENDING`, and writes `run.json` to the same directory. Each step keeps its README line, working directory, exit code or failure cause, elapsed time, and the first 64 KiB of each output stream. The exit code is `0` when every command succeeds and cleanup completes, and `1` after a step failure with clean teardown:
 
 ```text
 FAIL: README.md:7: docker compose up -d --wait --wait-timeout 60 exited with status 1
 ```
 
-Each run removes `run.json` and `preflight.json` left in the output directory by an earlier run. A command that cannot start is recorded as a failure with the cause `start_error`. If the temporary checkout cannot be removed, the exit code is `3` instead of `0` or `1`, and `run.json` keeps the result of the steps.
+Each run removes `run.json` and `preflight.json` left in the output directory by an earlier run. A command that cannot start is recorded as a failure with the cause `start_error`. On POSIX, each step runs in its own session so timeouts and signals (`SIGINT`, `SIGTERM`, `SIGHUP`) terminate the entire process group (`SIGTERM`, brief grace period, then `SIGKILL`) while preserving partial output. An interrupted run records `status: "ERROR"`, marks the active step `ERROR` with cause `"interrupted"`, leaves `first_failure` as `null`, and exits with code `3`. Additional signals received during cleanup do not interrupt teardown.
 
-`--step-timeout` limits each command and `--run-timeout` limits all of them together. The defaults are 300 and 600 seconds. A run passes when its commands exit with status 0; the comparison with the expected HTTP status is not part of this check yet.
+`--step-timeout` limits each command and `--run-timeout` limits all of them together. The defaults are 300 and 600 seconds. A run passes when its commands exit with status 0 and cleanup completes; the comparison with the expected HTTP status is not part of this check yet.
 
-The run does not remove what the Quickstart started. It starts the services in a Compose project named `checkout`, which stays running until you remove its containers, network, and built image. Remove them before another run, because the fixture publishes `127.0.0.1:18080`.
+Cleanup runs with its own timeouts (independent of `--run-timeout`) in a fixed order: `run.json` is written with `cleanup.status: "pending"`, any `FAIL` summary is printed, `docker compose -p <project> down --volumes --rmi local --timeout 10` runs from an empty directory outside the checkout whenever any `docker compose up` was attempted, containers, networks, volumes, and images matching `com.docker.compose.project=<project>` are verified (repeating `down` once if anything remains), `cleanup` is updated in `run.json`, and the temporary checkout is removed. `PASS` is printed only when everything is clean. If Compose cleanup fails, remaining resources cannot be verified, or the checkout cannot be deleted, `cleanup.status` is recorded as `"incomplete"`, `run.json` preserves `status`, `steps`, and `first_failure`, and the CLI exits with code `3` after printing `ERROR`, the remaining resources, and the manual recovery command.
 
 ## Try the FastAPI fixture
 

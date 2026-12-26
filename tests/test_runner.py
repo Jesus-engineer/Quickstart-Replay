@@ -1,8 +1,13 @@
 import io
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -10,12 +15,45 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from quickstart_replay.cli import main
-from quickstart_replay.plan import Step
+from quickstart_replay.plan import Plan, Step
 from quickstart_replay.runner import FAIL, OUTPUT_LIMIT, PASS, PENDING, RUN_TIMEOUT, TIMEOUT, execute_plan
 from test_plan import CURL, README, PreflightTestCase, RepositoryTestCase
 
 REAL_RUN = subprocess.run
+REAL_POPEN = subprocess.Popen
 COMPOSE = "docker compose up -d --wait --wait-timeout 60"
+
+
+class _StubPopen:
+    def __init__(self, argv, *, returncode=0, out_bytes=b"", err_bytes=b"", hang=False, **options):
+        self.argv = list(argv)
+        self.returncode = returncode
+        self._hang = hang
+        self._done = False
+        self.pid = 999999
+        if options.get("stdout") is not None and out_bytes:
+            options["stdout"].write(out_bytes)
+            options["stdout"].flush()
+        if options.get("stderr") is not None and err_bytes:
+            options["stderr"].write(err_bytes)
+            options["stderr"].flush()
+
+    def poll(self):
+        return self.returncode if self._done else None
+
+    def wait(self, timeout=None):
+        if self._hang and not self._done:
+            if timeout:
+                time.sleep(min(timeout, 0.05))
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        self._done = True
+        return self.returncode
+
+    def terminate(self):
+        self._done = True
+
+    def kill(self):
+        self._done = True
 
 
 class RunTests(PreflightTestCase):
@@ -29,23 +67,32 @@ class RunTests(PreflightTestCase):
         self.curl_stderr = b""
         self.on_compose = None
 
-        def fake_run(argv, **options):
+        def fake_popen(argv, **options):
             if argv[0] in {"git", "cp"}:
-                return REAL_RUN(argv, **options)
+                return REAL_POPEN(argv, **options)
             self.calls.append(argv)
             if argv[:3] == ["docker", "compose", "up"]:
                 if self.on_compose is not None:
                     self.on_compose(options)
                 if self.compose_error is not None:
-                    raise self.compose_error(argv, options)
-                return SimpleNamespace(returncode=self.compose_exit, stdout=b"", stderr=self.compose_stderr)
+                    error = self.compose_error(argv, options | {"timeout": 0})
+                    if isinstance(error, subprocess.TimeoutExpired):
+                        return _StubPopen(argv, hang=True, **options)
+                    raise error
+                return _StubPopen(argv, returncode=self.compose_exit, err_bytes=self.compose_stderr, **options)
             if argv[0] == "curl":
-                return SimpleNamespace(returncode=self.curl_exit, stdout=b"", stderr=self.curl_stderr)
-            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+                return _StubPopen(argv, returncode=self.curl_exit, err_bytes=self.curl_stderr, **options)
+            return _StubPopen(argv, returncode=0, **options)
 
-        run = patch("quickstart_replay.runner.subprocess.run", side_effect=fake_run)
-        run.start()
-        self.addCleanup(run.stop)
+        popen = patch("quickstart_replay.runner.subprocess.Popen", side_effect=fake_popen)
+        cleanup = patch(
+            "quickstart_replay.compose._run_isolated",
+            return_value=SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+        )
+        popen.start()
+        cleanup.start()
+        self.addCleanup(popen.stop)
+        self.addCleanup(cleanup.stop)
 
     def run_cli(self, *extra):
         self.save(asdict(self.plan()))
@@ -295,7 +342,7 @@ class StepTests(RepositoryTestCase):
 
     def setUp(self):
         super().setUp()
-        real = patch("quickstart_replay.runner.subprocess.run", REAL_RUN)
+        real = patch("quickstart_replay.runner.subprocess.Popen", REAL_POPEN)
         real.start()
         self.addCleanup(real.stop)
 
@@ -318,7 +365,131 @@ class StepTests(RepositoryTestCase):
         self.assertLessEqual(len(result.steps[0].stdout), OUTPUT_LIMIT)
 
 
-if __name__ == "__main__":
-    import unittest
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
+
+def _wait_until_dead(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX process group semantics required")
+class ProcessTests(unittest.TestCase):
+    """POSIX process-group isolation, termination, and non-blocking I/O without Git or Docker."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="qr-proc-")
+        self.addCleanup(temporary.cleanup)
+        self.workdir = Path(temporary.name)
+
+    def _plan_for(self, argv: list[str]) -> Plan:
+        return Plan(
+            schema_version=1,
+            repo=str(self.workdir),
+            commit="0" * 40,
+            readme="README.md",
+            section="Quickstart (Linux)",
+            profile="linux-bash",
+            readme_sha256="0" * 64,
+            steps=[Step(5, argv, 200)],
+        )
+
+    def _spawn_ignoring_grandchild_script(self, pid_file: Path) -> str:
+        grandchild = (
+            "import os, pathlib, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "print('partial-before-kill', flush=True); "
+            "time.sleep(60)"
+        )
+        return (
+            "import subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
+            "p.wait()"
+        )
+
+    def test_grandchild_ignoring_sigterm_dies_after_timeout_and_preserves_partial_output(self):
+        pid_file = self.workdir / "grandchild-timeout.pid"
+        script = self._spawn_ignoring_grandchild_script(pid_file)
+        plan = self._plan_for([sys.executable, "-c", script])
+
+        with patch("quickstart_replay.runner.TERMINATE_GRACE_SECONDS", 0.2):
+            result = execute_plan(self.workdir, plan, step_timeout=0.6)
+
+        self.assertEqual(result.status, FAIL)
+        self.assertEqual(result.first_failure, {"step": "01", "line": 5, "exit_code": None, "cause": TIMEOUT})
+        self.assertIn("partial-before-kill", result.steps[0].stdout)
+        self.assertTrue(pid_file.exists(), "grandchild did not start before timeout")
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.addCleanup(lambda: _pid_alive(grandchild_pid) and os.kill(grandchild_pid, signal.SIGKILL))
+        self.assertTrue(_wait_until_dead(grandchild_pid), f"grandchild {grandchild_pid} survived timeout")
+
+    def test_grandchild_ignoring_sigterm_dies_after_interruption_and_preserves_partial_output(self):
+        pid_file = self.workdir / "grandchild-interrupt.pid"
+        script = self._spawn_ignoring_grandchild_script(pid_file)
+        plan = self._plan_for([sys.executable, "-c", script])
+        stop_event = threading.Event()
+
+        def trigger_interrupt():
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not pid_file.exists():
+                time.sleep(0.05)
+            time.sleep(0.1)
+            stop_event.set()
+
+        trigger = threading.Thread(target=trigger_interrupt, daemon=True)
+        trigger.start()
+        with patch("quickstart_replay.runner.TERMINATE_GRACE_SECONDS", 0.2):
+            result = execute_plan(self.workdir, plan, step_timeout=10.0, stop_event=stop_event)
+        trigger.join(timeout=2.0)
+
+        self.assertEqual(result.status, "ERROR")
+        self.assertIsNone(result.first_failure)
+        self.assertEqual(result.steps[0].status, "ERROR")
+        self.assertEqual(result.steps[0].cause, "interrupted")
+        self.assertIn("partial-before-kill", result.steps[0].stdout)
+        self.assertTrue(pid_file.exists(), "grandchild did not start before interruption")
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.addCleanup(lambda: _pid_alive(grandchild_pid) and os.kill(grandchild_pid, signal.SIGKILL))
+        self.assertTrue(_wait_until_dead(grandchild_pid), f"grandchild {grandchild_pid} survived interruption")
+
+    def test_descendant_holding_pipes_open_does_not_block_runner(self):
+        pid_file = self.workdir / "holder.pid"
+        holder = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "time.sleep(15)"
+        )
+        parent = (
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {holder!r}], start_new_session=True); "
+            "print('parent-finished', flush=True)"
+        )
+        plan = self._plan_for([sys.executable, "-c", parent])
+
+        started = time.monotonic()
+        result = execute_plan(self.workdir, plan, step_timeout=10.0)
+        elapsed = time.monotonic() - started
+
+        if pid_file.exists():
+            holder_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            self.addCleanup(lambda: _pid_alive(holder_pid) and os.kill(holder_pid, signal.SIGKILL))
+
+        self.assertEqual(result.status, PASS)
+        self.assertIn("parent-finished", result.steps[0].stdout)
+        self.assertLess(elapsed, 4.0)
+
+
+if __name__ == "__main__":
     unittest.main()

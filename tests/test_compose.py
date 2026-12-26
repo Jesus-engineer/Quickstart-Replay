@@ -1,0 +1,433 @@
+import io
+import json
+import os
+import signal
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from quickstart_replay.cli import main
+from quickstart_replay.compose import (
+    CLEANUP_COMPLETE,
+    CLEANUP_INCOMPLETE,
+    CLEANUP_PENDING,
+    COMPOSE_PROJECT_LABEL,
+    cleanup_compose_project,
+    compose_project_name,
+    recovery_command,
+)
+from quickstart_replay.runner import ERROR, FAIL, INTERRUPTED, PASS, PENDING, RUN_TIMEOUT, START_ERROR, TIMEOUT
+from test_plan import CURL, PreflightTestCase
+
+COMPOSE = "docker compose up -d --wait --wait-timeout 60"
+REAL_POPEN = subprocess.Popen
+
+
+class FakePopen:
+    """Minimal Popen double that writes bytes to the caller's stdout/stderr file objects."""
+
+    def __init__(self, argv, *, returncode=0, out_bytes=b"", err_bytes=b"", wait_hook=None, **options):
+        self.argv = list(argv)
+        self.options = options
+        self.returncode = returncode
+        self._wait_hook = wait_hook
+        self.pid = 424242
+        self._done = False
+        self.terminated = False
+        self.killed = False
+        if options.get("stdout") is not None and out_bytes:
+            options["stdout"].write(out_bytes)
+            options["stdout"].flush()
+        if options.get("stderr") is not None and err_bytes:
+            options["stderr"].write(err_bytes)
+            options["stderr"].flush()
+
+    def poll(self):
+        return self.returncode if self._done else None
+
+    def wait(self, timeout=None):
+        if self._wait_hook is not None and not self._done:
+            self._wait_hook(self, timeout)
+        self._done = True
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self._done = True
+
+    def kill(self):
+        self.killed = True
+        self._done = True
+
+
+class ComposeUnitTests(unittest.TestCase):
+    def test_project_name_uses_run_id_prefix(self):
+        self.assertEqual(compose_project_name("abc123"), "quickstart-replay-abc123")
+
+    def test_cleanup_runs_down_from_empty_dir_and_inspects_by_exact_label(self):
+        commands = []
+        cwds = []
+
+        def fake_run(argv, workdir, env, timeout):
+            commands.append(argv)
+            cwd = Path(workdir)
+            cwds.append((cwd, list(cwd.iterdir())))
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        project = "quickstart-replay-deadbeef"
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            result = cleanup_compose_project(project, {"PATH": "/usr/bin"}, run_down=True)
+
+        self.assertEqual(result.status, CLEANUP_COMPLETE)
+        self.assertEqual(result.project, project)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.remaining, {"containers": [], "networks": [], "volumes": [], "images": [], "checkout": []})
+        self.assertEqual(
+            commands[0],
+            ["docker", "compose", "-p", project, "down", "--volumes", "--rmi", "local", "--timeout", "10"],
+        )
+        # Empty directory outside any checkout
+        self.assertEqual(cwds[0][1], [])
+        label_filter = f"label={COMPOSE_PROJECT_LABEL}={project}"
+        self.assertEqual(
+            commands[1:],
+            [
+                ["docker", "ps", "-a", "-q", "--filter", label_filter],
+                ["docker", "network", "ls", "-q", "--filter", label_filter],
+                ["docker", "volume", "ls", "-q", "--filter", label_filter],
+                ["docker", "image", "ls", "-q", "--filter", label_filter],
+            ],
+        )
+        for argv in commands:
+            self.assertNotIn("prune", argv)
+
+    def test_cleanup_repeats_down_once_when_resources_remain(self):
+        commands = []
+        ps_calls = 0
+
+        def fake_run(argv, workdir, env, timeout):
+            nonlocal ps_calls
+            commands.append(argv)
+            if argv[:2] == ["docker", "ps"]:
+                ps_calls += 1
+                if ps_calls == 1:
+                    return SimpleNamespace(returncode=0, stdout=b"cid-1\n", stderr=b"")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        project = "quickstart-replay-retry1"
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            result = cleanup_compose_project(project, {"PATH": "/usr/bin"}, run_down=True)
+
+        self.assertEqual(result.status, CLEANUP_COMPLETE)
+        down_calls = [cmd for cmd in commands if cmd[:2] == ["docker", "compose"] and "down" in cmd]
+        self.assertEqual(len(down_calls), 2)
+
+    def test_cleanup_is_incomplete_when_resources_still_remain_after_retry(self):
+        def fake_run(argv, workdir, env, timeout):
+            if argv[:2] == ["docker", "ps"]:
+                return SimpleNamespace(returncode=0, stdout=b"stuck-container\n", stderr=b"")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        project = "quickstart-replay-stuck1"
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            result = cleanup_compose_project(project, {"PATH": "/usr/bin"}, run_down=True)
+
+        self.assertEqual(result.status, CLEANUP_INCOMPLETE)
+        self.assertEqual(result.remaining["containers"], ["stuck-container"])
+
+    def test_cleanup_is_incomplete_when_inspection_fails(self):
+        def fake_run(argv, workdir, env, timeout):
+            if argv[:3] == ["docker", "network", "ls"]:
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=b"daemon unreachable")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        project = "quickstart-replay-inspectfail"
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            result = cleanup_compose_project(project, {"PATH": "/usr/bin"}, run_down=True)
+
+        self.assertEqual(result.status, CLEANUP_INCOMPLETE)
+        self.assertTrue(any("daemon unreachable" in err for err in result.errors))
+
+    def test_cleanup_uses_own_timeouts_independent_of_run_timeout(self):
+        seen_timeouts = []
+
+        def fake_run(argv, workdir, env, timeout):
+            seen_timeouts.append(timeout)
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            cleanup_compose_project(
+                "quickstart-replay-timeouts", {"PATH": "/usr/bin"}, run_down=True,
+                down_timeout=25.0, inspect_timeout=12.0,
+            )
+
+        self.assertEqual(seen_timeouts, [25.0, 12.0, 12.0, 12.0, 12.0])
+
+    def test_cleanup_treats_no_config_file_with_zero_remaining_as_complete(self):
+        def fake_run(argv, workdir, env, timeout):
+            if argv[:2] == ["docker", "compose"]:
+                return SimpleNamespace(returncode=14, stdout=b"", stderr=b"no configuration file provided: not found")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        with patch("quickstart_replay.compose._run_isolated", side_effect=fake_run):
+            result = cleanup_compose_project("quickstart-replay-noenv", {"PATH": "/usr/bin"}, run_down=True)
+
+        self.assertEqual(result.status, CLEANUP_COMPLETE)
+        self.assertEqual(result.errors, [])
+
+
+class ComposeRunIntegrationUnitTests(PreflightTestCase):
+    """CLI + runner unit tests without Docker covering isolation, order, signals, and cleanup."""
+
+    def setUp(self):
+        super().setUp()
+        self.step_calls = []
+        self.step_envs = []
+        self.docker_cleanup_calls = []
+        self.compose_exit = 0
+        self.compose_stderr = b""
+        self.compose_error = None
+        self.compose_wait_hook = None
+        self.curl_exit = 0
+        self.cleanup_down_result = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        self.cleanup_remaining_stdout = {"ps": b"", "network": b"", "volume": b"", "image": b""}
+        self.cleanup_inspect_error = None
+        self.on_cleanup_down = None
+
+        def fake_popen(argv, **options):
+            if argv[0] in {"git", "cp"}:
+                return REAL_POPEN(argv, **options)
+            self.step_calls.append(list(argv))
+            self.step_envs.append(dict(options.get("env") or {}))
+            if argv[:3] == ["docker", "compose", "up"]:
+                if self.compose_error is not None:
+                    raise self.compose_error(argv, options)
+                return FakePopen(
+                    argv, returncode=self.compose_exit, err_bytes=self.compose_stderr,
+                    wait_hook=self.compose_wait_hook, **options,
+                )
+            if argv[0] == "curl":
+                return FakePopen(argv, returncode=self.curl_exit, **options)
+            return FakePopen(argv, returncode=0, **options)
+
+        def fake_compose_run(argv, workdir, env, timeout):
+            self.docker_cleanup_calls.append((list(argv), Path(workdir)))
+            if argv[:2] == ["docker", "compose"]:
+                if self.on_cleanup_down is not None:
+                    self.on_cleanup_down(argv, {"cwd": workdir, "env": env, "timeout": timeout})
+                return self.cleanup_down_result
+            if self.cleanup_inspect_error is not None:
+                return self.cleanup_inspect_error
+            resource = argv[1]
+            return SimpleNamespace(returncode=0, stdout=self.cleanup_remaining_stdout.get(resource, b""), stderr=b"")
+
+        popen_patch = patch("quickstart_replay.runner.subprocess.Popen", side_effect=fake_popen)
+        cleanup_patch = patch("quickstart_replay.compose._run_isolated", side_effect=fake_compose_run)
+        popen_patch.start()
+        cleanup_patch.start()
+        self.addCleanup(popen_patch.stop)
+        self.addCleanup(cleanup_patch.stop)
+
+    def run_cli(self, *extra):
+        self.save(asdict(self.plan()))
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out), *extra])
+        return status, output.getvalue(), errors.getvalue()
+
+    def read_json(self, name):
+        return json.loads((self.out / name).read_text(encoding="utf-8"))
+
+    def test_unique_project_in_env_and_evidence_without_changing_argv(self):
+        with patch("quickstart_replay.cli.new_run_id", return_value="11223344aabbccdd"):
+            status, output, errors = self.run_cli()
+
+        project = "quickstart-replay-11223344aabbccdd"
+        self.assertEqual((status, errors), (0, ""))
+        self.assertEqual(self.step_calls[0], COMPOSE.split())
+        self.assertEqual(self.step_envs[0]["COMPOSE_PROJECT_NAME"], project)
+        self.assertIn(project, output.splitlines()[0])
+
+        preflight = self.read_json("preflight.json")
+        run_data = self.read_json("run.json")
+        self.assertEqual(preflight["run_id"], "11223344aabbccdd")
+        self.assertEqual(preflight["compose_project"], project)
+        self.assertEqual(run_data["run_id"], "11223344aabbccdd")
+        self.assertEqual(run_data["compose_project"], project)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+        self.assertEqual(run_data["cleanup"]["project"], project)
+
+    def test_cleanup_order_writes_pending_prints_fail_runs_down_updates_run_json_then_deletes_checkout(self):
+        self.compose_exit, self.compose_stderr = 1, b"env file .env not found"
+        events = []
+        original_write = None
+
+        import quickstart_replay.cli as cli_module
+        original_write = cli_module._write_json
+
+        def record_write(path, payload):
+            if path.name == "run.json":
+                events.append(("write_run", payload["cleanup"]["status"]))
+            return original_write(path, payload)
+
+        def record_down(argv, options):
+            events.append(("compose_down", Path(options["cwd"]).exists()))
+
+        self.on_cleanup_down = record_down
+
+        class TrackingTempDir(tempfile.TemporaryDirectory):
+            def __exit__(self, exc, value, tb):
+                events.append(("delete_checkout", True))
+                return super().__exit__(exc, value, tb)
+
+        with patch("quickstart_replay.cli._write_json", side_effect=record_write), patch(
+            "quickstart_replay.runner.TemporaryDirectory", TrackingTempDir,
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL:", errors)
+        self.assertEqual(
+            events,
+            [
+                ("write_run", CLEANUP_PENDING),
+                ("compose_down", True),
+                ("write_run", CLEANUP_COMPLETE),
+                ("delete_checkout", True),
+            ],
+        )
+
+    def test_compose_cleanup_failure_after_pass_exits_3_and_preserves_pass_in_run_json(self):
+        self.cleanup_remaining_stdout["ps"] = b"orphan-container-1\n"
+
+        with patch("quickstart_replay.cli.new_run_id", return_value="passfailcleanup"):
+            status, output, errors = self.run_cli()
+
+        project = "quickstart-replay-passfailcleanup"
+        self.assertEqual(status, 3)
+        self.assertNotIn("PASS:", output)
+        self.assertIn("ERROR:", errors)
+        self.assertIn("orphan-container-1", errors)
+        self.assertIn(recovery_command(project), errors)
+
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], PASS)
+        self.assertIsNone(run_data["first_failure"])
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        self.assertEqual(run_data["cleanup"]["remaining"]["containers"], ["orphan-container-1"])
+
+    def test_compose_cleanup_failure_after_fail_exits_3_and_preserves_fail_and_first_failure(self):
+        self.compose_exit, self.compose_stderr = 1, b"boom"
+        self.cleanup_remaining_stdout["network"] = b"orphan-net-1\n"
+
+        with patch("quickstart_replay.cli.new_run_id", return_value="failfailcleanup"):
+            status, output, errors = self.run_cli()
+
+        project = "quickstart-replay-failfailcleanup"
+        self.assertEqual(status, 3)
+        self.assertIn("FAIL:", errors)
+        self.assertIn("ERROR:", errors)
+        self.assertIn("orphan-net-1", errors)
+        self.assertIn(recovery_command(project), errors)
+
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], FAIL)
+        self.assertEqual(run_data["first_failure"], {"step": "02", "line": 5, "exit_code": 1, "cause": "exit_code"})
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        self.assertEqual(run_data["cleanup"]["remaining"]["networks"], ["orphan-net-1"])
+
+    def test_inspection_failure_marks_cleanup_incomplete_and_exits_3(self):
+        self.cleanup_inspect_error = SimpleNamespace(returncode=1, stdout=b"", stderr=b"cannot connect to docker")
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertNotIn("PASS:", output)
+        self.assertIn("ERROR:", errors)
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], PASS)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        self.assertTrue(run_data["cleanup"]["errors"])
+
+    def test_interruption_sets_error_interrupted_restores_handlers_and_ignores_second_signal_in_cleanup(self):
+        before_sigint = signal.getsignal(signal.SIGINT)
+        before_sigterm = signal.getsignal(signal.SIGTERM)
+        second_signal_sent = []
+
+        def send_sigint(proc, timeout):
+            signal.raise_signal(signal.SIGINT)
+            raise subprocess.TimeoutExpired(proc.argv, timeout)
+
+        def send_second_signal_during_cleanup(argv, options):
+            second_signal_sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+        self.compose_wait_hook = send_sigint
+        self.on_cleanup_down = send_second_signal_during_cleanup
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(signal.getsignal(signal.SIGINT), before_sigint)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before_sigterm)
+        self.assertTrue(second_signal_sent)
+        self.assertIn("ERROR:", errors)
+
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], ERROR)
+        self.assertIsNone(run_data["first_failure"])
+        self.assertEqual(run_data["steps"][0]["status"], PASS)
+        self.assertEqual(run_data["steps"][1]["status"], ERROR)
+        self.assertEqual(run_data["steps"][1]["cause"], INTERRUPTED)
+        self.assertEqual(run_data["steps"][2]["status"], PENDING)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+
+    def test_checkout_deletion_failure_adds_path_to_remaining_and_updates_run_json(self):
+        class FailingCleanupTemporaryDirectory(tempfile.TemporaryDirectory):
+            def __exit__(self, exc, value, tb):
+                super().__exit__(exc, value, tb)
+                raise PermissionError("cannot remove temporary checkout")
+
+        with patch("quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertNotIn("PASS:", output)
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], PASS)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        self.assertEqual(len(run_data["cleanup"]["remaining"]["checkout"]), 1)
+
+    def test_start_error_and_timeouts_all_run_cleanup_when_compose_up_was_attempted(self):
+        self.compose_error = lambda argv, options: FileNotFoundError(2, "No such file", argv[0])
+        status, _, _ = self.run_cli()
+        self.assertEqual(status, 1)
+        self.assertEqual(self.read_json("run.json")["first_failure"]["cause"], START_ERROR)
+        self.assertTrue(any(cmd[:2] == ["docker", "compose"] for cmd, _ in self.docker_cleanup_calls))
+
+        self.compose_error = None
+        self.docker_cleanup_calls.clear()
+
+        def hang_forever(proc, timeout):
+            raise subprocess.TimeoutExpired(proc.argv, timeout)
+
+        self.compose_wait_hook = hang_forever
+        status, _, _ = self.run_cli("--step-timeout", "1", "--run-timeout", "60")
+        self.assertEqual(status, 1)
+        self.assertEqual(self.read_json("run.json")["first_failure"]["cause"], TIMEOUT)
+        self.assertTrue(any(cmd[:2] == ["docker", "compose"] for cmd, _ in self.docker_cleanup_calls))
+
+        self.docker_cleanup_calls.clear()
+        status, _, _ = self.run_cli("--step-timeout", "60", "--run-timeout", "1")
+        self.assertEqual(status, 1)
+        self.assertEqual(self.read_json("run.json")["first_failure"]["cause"], RUN_TIMEOUT)
+        self.assertTrue(any(cmd[:2] == ["docker", "compose"] for cmd, _ in self.docker_cleanup_calls))
+
+
+if __name__ == "__main__":
+    unittest.main()
