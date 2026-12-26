@@ -17,7 +17,17 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
-from .compose import CleanupResult, compose_project_name, is_compose_up, pending_cleanup
+from .compose import (
+    CleanupResult,
+    POLL_INTERVAL,
+    ProcessStartError,
+    REAP_TIMEOUT,
+    TERMINATE_GRACE_SECONDS,
+    compose_project_name,
+    is_compose_up,
+    pending_cleanup,
+    run_process_group,
+)
 from .plan import Plan, PlanBlocked, Step, build_plan, run_git
 
 PASS = "PASS"
@@ -33,9 +43,6 @@ INTERNAL_ERROR = "internal_error"
 DEFAULT_STEP_TIMEOUT = 300
 DEFAULT_RUN_TIMEOUT = 600
 OUTPUT_LIMIT = 64 * 1024
-TERMINATE_GRACE_SECONDS = 2.0
-POLL_INTERVAL = 0.05
-REAP_TIMEOUT = 5.0
 
 HANDLED_SIGNALS = tuple(
     getattr(signal, name)
@@ -73,6 +80,7 @@ class RunResult:
     steps: list[StepResult]
     first_failure: dict[str, object] | None
     cleanup: CleanupResult
+    interrupted: bool = False
 
 
 class RunInterrupted(Exception):
@@ -91,8 +99,10 @@ class SignalController:
     def enter_execution(self) -> None:
         self._phase = "execution"
 
-    def enter_cleanup(self) -> None:
+    def enter_cleanup(self) -> bool:
+        """Transition atomically to cleanup and return whether a signal arrived before cleanup."""
         self._phase = "cleanup"
+        return self.interrupted.is_set()
 
     def _handle(self, signum: int, _frame: object) -> None:
         if self._phase == "cleanup":
@@ -231,6 +241,7 @@ def execute_plan(
         steps=results,
         first_failure=first_failure,
         cleanup=pending_cleanup(project),
+        interrupted=any(step_res.cause == INTERRUPTED for step_res in results),
     )
 
 
@@ -256,57 +267,25 @@ def _run_step(
     stop_event: threading.Event | None = None,
 ) -> StepResult:
     started = time.monotonic()
-    deadline = started + timeout
-    popen_kwargs: dict[str, object] = {
-        "cwd": directory,
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-    }
-    if os.name == "posix":
-        popen_kwargs["start_new_session"] = True
-    elif os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-
-    with TemporaryFile() as stdout_file, TemporaryFile() as stderr_file:
-        popen_kwargs["stdout"] = stdout_file
-        popen_kwargs["stderr"] = stderr_file
-        try:
-            process = subprocess.Popen(step.argv, **popen_kwargs)
-        except OSError as error:
-            _, stderr, truncated = _capture(None, str(error).encode("utf-8"))
-            return replace(
-                result, status=FAIL, cause=START_ERROR, elapsed_seconds=time.monotonic() - started,
-                stderr=stderr, output_truncated=truncated,
-            )
-
-        interrupted = False
-        timed_out = False
-        try:
-            while True:
-                if stop_event is not None and stop_event.is_set():
-                    interrupted = True
-                    _terminate_process_tree(process, TERMINATE_GRACE_SECONDS)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    if process.poll() is not None:
-                        break
-                    timed_out = True
-                    _terminate_process_tree(process, TERMINATE_GRACE_SECONDS)
-                    break
-                try:
-                    process.wait(timeout=min(POLL_INTERVAL, remaining))
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-        except KeyboardInterrupt:
-            interrupted = True
-            _terminate_process_tree(process, TERMINATE_GRACE_SECONDS)
-
-        stdout_file.seek(0)
-        stdout_bytes = stdout_file.read(OUTPUT_LIMIT + 1)
-        stderr_file.seek(0)
-        stderr_bytes = stderr_file.read(OUTPUT_LIMIT + 1)
+    try:
+        returncode, stdout_bytes, stderr_bytes, timed_out, interrupted = run_process_group(
+            step.argv,
+            directory,
+            env,
+            timeout,
+            output_limit=OUTPUT_LIMIT,
+            stop_event=stop_event,
+            grace_seconds=TERMINATE_GRACE_SECONDS,
+            popen=subprocess.Popen,
+            temp_file=TemporaryFile,
+        )
+    except ProcessStartError as error:
+        cause_error = error.__cause__ if error.__cause__ is not None else error
+        _, stderr, truncated = _capture(None, str(cause_error).encode("utf-8"))
+        return replace(
+            result, status=FAIL, cause=START_ERROR, elapsed_seconds=time.monotonic() - started,
+            stderr=stderr, output_truncated=truncated,
+        )
 
     elapsed = time.monotonic() - started
     stdout, stderr, truncated = _capture(stdout_bytes, stderr_bytes)
@@ -322,75 +301,12 @@ def _run_step(
         )
     return replace(
         result,
-        status=PASS if process.returncode == 0 else FAIL,
-        exit_code=process.returncode,
-        cause=None if process.returncode == 0 else EXIT_CODE,
+        status=PASS if returncode == 0 else FAIL,
+        exit_code=returncode,
+        cause=None if returncode == 0 else EXIT_CODE,
         elapsed_seconds=elapsed,
         stdout=stdout, stderr=stderr, output_truncated=truncated,
     )
-
-
-def _process_group_exists(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _terminate_process_tree(process: subprocess.Popen[bytes], grace_seconds: float) -> None:
-    if os.name == "posix":
-        pgid = process.pid
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-        grace_deadline = time.monotonic() + grace_seconds
-        while True:
-            remaining = grace_deadline - time.monotonic()
-            if process.poll() is None:
-                if remaining <= 0:
-                    break
-                try:
-                    process.wait(timeout=min(POLL_INTERVAL, remaining))
-                except subprocess.TimeoutExpired:
-                    continue
-            if not _process_group_exists(pgid):
-                break
-            if remaining <= 0:
-                break
-            time.sleep(min(POLL_INTERVAL, remaining))
-
-        if process.poll() is None or _process_group_exists(pgid):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        if process.poll() is None:
-            try:
-                process.wait(timeout=REAP_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                pass
-        return
-
-    try:
-        process.terminate()
-    except OSError:
-        pass
-    try:
-        process.wait(timeout=grace_seconds)
-    except subprocess.TimeoutExpired:
-        try:
-            process.kill()
-        except OSError:
-            pass
-        try:
-            process.wait(timeout=REAP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 def _capture(*outputs: bytes | None) -> tuple[str, str, bool]:

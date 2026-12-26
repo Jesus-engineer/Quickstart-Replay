@@ -490,6 +490,23 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("parent-finished", result.steps[0].stdout)
         self.assertLess(elapsed, 4.0)
 
+    def test_cleanup_command_timeout_kills_child_ignoring_sigterm_and_does_not_hang_on_pipes(self):
+        from quickstart_replay.compose import _run_isolated
+
+        pid_file = self.workdir / "cleanup-child.pid"
+        script = self._spawn_ignoring_grandchild_script(pid_file)
+        started = time.monotonic()
+        with patch("quickstart_replay.compose.TERMINATE_GRACE_SECONDS", 0.2):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _run_isolated([sys.executable, "-c", script], self.workdir, os.environ.copy(), 0.6)
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 4.0)
+        self.assertTrue(pid_file.exists(), "child did not start before timeout")
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.addCleanup(lambda: _pid_alive(child_pid) and os.kill(child_pid, signal.SIGKILL))
+        self.assertTrue(_wait_until_dead(child_pid), f"cleanup child {child_pid} survived timeout")
+
 
 @unittest.skipUnless(os.name == "posix", "POSIX signal process-group semantics required")
 class PreflightSignalTests(RepositoryTestCase):

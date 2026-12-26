@@ -14,6 +14,7 @@ from .compose import (
     CleanupResult,
     cleanup_compose_project,
     compose_project_name,
+    empty_remaining,
     recovery_command,
 )
 from .plan import PlanBlocked, build_plan
@@ -136,6 +137,11 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
                         checkout, plan, step_timeout=step_timeout, run_timeout=run_timeout,
                         run_id=run_id, compose_project=project, stop_event=signals.interrupted,
                     )
+                    if signals.enter_cleanup():
+                        if result.status == FAIL:
+                            result = replace(result, interrupted=True)
+                        else:
+                            result = replace(result, status=ERROR, first_failure=None, interrupted=True)
                     write_status = _safe_write_json(out / "run.json", asdict(result))
                     if result.status == FAIL:
                         print(_summary(result), file=sys.stderr)
@@ -144,9 +150,17 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
                 finally:
                     signals.enter_cleanup()
                     run_down = True if result is None else attempted_compose_up(result)
-                    cleanup = cleanup_compose_project(
-                        project, _tool_environment(), run_down=run_down, checkout=checkout,
-                    )
+                    try:
+                        cleanup = cleanup_compose_project(
+                            project, _tool_environment(), run_down=run_down, checkout=checkout,
+                        )
+                    except Exception as error:
+                        cleanup = CleanupResult(
+                            status=CLEANUP_INCOMPLETE,
+                            project=project,
+                            remaining=empty_remaining(),
+                            errors=[f"unexpected cleanup error: {error}"],
+                        )
                     if result is not None:
                         result = replace(result, cleanup=cleanup)
                         update_status = _safe_write_json(out / "run.json", asdict(result))
@@ -187,10 +201,14 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
         print(f"ERROR: {internal_error}", file=sys.stderr)
     if result is not None and result.status == ERROR:
         print(_summary(result), file=sys.stderr)
+    elif result is not None and result.interrupted:
+        print(f"ERROR: run was interrupted for {result.commit}", file=sys.stderr)
     if cleanup is not None and cleanup.status != CLEANUP_COMPLETE:
         print(_cleanup_error_summary(cleanup), file=sys.stderr)
         return 3
     if internal_error is not None or write_status != 0:
+        return 3
+    if result is not None and result.interrupted:
         return 3
     assert result is not None
     if result.status == PASS:
@@ -211,6 +229,8 @@ def _summary(result: RunResult) -> str:
                 f"ERROR: {result.readme}:{error_step.line}: "
                 f"{join_arguments(error_step.argv)} failed due to an internal error: {detail}"
             )
+        if result.interrupted:
+            return f"ERROR: run was interrupted for {result.commit}"
         return f"ERROR: run failed for {result.commit}"
 
     step = result.steps[int(result.first_failure["step"]) - 1]

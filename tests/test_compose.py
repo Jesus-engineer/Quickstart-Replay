@@ -663,6 +663,116 @@ class ComposeRunIntegrationUnitTests(PreflightTestCase):
                     self.assertFalse(any(arg.startswith("--file=") for arg in argv))
                     self.assertNotIn("COMPOSE_FILE", env)
 
+    def test_unexpected_exception_in_compose_down_records_error_runs_inspection_and_exits_3(self):
+        def crash_on_down(argv, options):
+            raise RuntimeError("unexpected down crash")
+
+        self.on_cleanup_down = crash_on_down
+        self.cleanup_remaining_stdout["ps"] = b"leaked-cid\n"
+
+        with patch("quickstart_replay.cli.new_run_id", return_value="downcrash123"):
+            status, output, errors = self.run_cli()
+
+        project = "quickstart-replay-downcrash123"
+        self.assertEqual(status, 3)
+        self.assertNotIn("PASS:", output)
+        self.assertIn(recovery_command(project), errors)
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], PASS)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        self.assertEqual(run_data["cleanup"]["remaining"]["containers"], ["leaked-cid"])
+        self.assertTrue(any("unexpected down crash" in err for err in run_data["cleanup"]["errors"]))
+
+    def test_cleanup_fallback_survives_cwd_file_not_found_and_runs_down(self):
+        down_calls = []
+        self.on_cleanup_down = lambda argv, options: down_calls.append(list(argv))
+
+        with patch("quickstart_replay.compose.TemporaryDirectory", side_effect=OSError("disk full")), patch(
+            "quickstart_replay.compose.Path.cwd", side_effect=FileNotFoundError("cwd removed"),
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(len(down_calls), 1)
+        run_data = self.read_json("run.json")
+        self.assertIs(run_data["interrupted"], False)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+
+    def test_cleanup_temp_dir_deletion_failure_marks_incomplete_with_path_and_recovery_command(self):
+        created_dirs = []
+
+        class FailingCleanupDir(tempfile.TemporaryDirectory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_dirs.append(self.name)
+
+            def cleanup(self):
+                super().cleanup()
+                raise PermissionError("cannot remove cleanup dir")
+
+            def __exit__(self, exc, value, tb):
+                self.cleanup()
+
+        with patch("quickstart_replay.compose.TemporaryDirectory", FailingCleanupDir), patch(
+            "quickstart_replay.cli.new_run_id", return_value="cleandirfail",
+        ):
+            status, output, errors = self.run_cli()
+
+        project = "quickstart-replay-cleandirfail"
+        self.assertEqual(status, 3)
+        self.assertNotIn("PASS:", output)
+        self.assertEqual(len(created_dirs), 1)
+        self.assertIn(created_dirs[0], errors)
+        self.assertIn(recovery_command(project), errors)
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], PASS)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        all_remaining = [item for items in run_data["cleanup"]["remaining"].values() for item in items]
+        self.assertIn(created_dirs[0], all_remaining)
+
+    def test_signal_after_failed_step_preserves_fail_and_first_failure_records_interrupted_and_exits_3(self):
+        self.compose_exit, self.compose_stderr = 1, b"compose failed"
+
+        def fail_then_signal(proc, timeout):
+            signal.raise_signal(signal.SIGINT)
+
+        self.compose_wait_hook = fail_then_signal
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertIn("FAIL:", errors)
+        self.assertIn("interrupted", errors.lower())
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], FAIL)
+        self.assertEqual(run_data["first_failure"], {"step": "02", "line": 5, "exit_code": 1, "cause": "exit_code"})
+        self.assertIs(run_data["interrupted"], True)
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+
+    def test_signal_after_last_passing_step_sets_error_records_interrupted_and_exits_3(self):
+        import quickstart_replay.runner as runner_module
+        real_run_step = runner_module._run_step
+
+        def signal_after_curl(directory, step, result, env, timeout, **kwargs):
+            step_result = real_run_step(directory, step, result, env, timeout, **kwargs)
+            if step.argv[0] == "curl":
+                signal.raise_signal(signal.SIGINT)
+            return step_result
+
+        with patch("quickstart_replay.runner._run_step", side_effect=signal_after_curl):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertNotIn("PASS:", output)
+        self.assertIn("ERROR:", errors)
+        self.assertIn("interrupted", errors.lower())
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], ERROR)
+        self.assertIsNone(run_data["first_failure"])
+        self.assertIs(run_data["interrupted"], True)
+        self.assertEqual([step["status"] for step in run_data["steps"]], [PASS, PASS, PASS])
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+
 
 if __name__ == "__main__":
     unittest.main()
