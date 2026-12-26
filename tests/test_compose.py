@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import asdict
@@ -772,6 +773,149 @@ class ComposeRunIntegrationUnitTests(PreflightTestCase):
         self.assertIs(run_data["interrupted"], True)
         self.assertEqual([step["status"] for step in run_data["steps"]], [PASS, PASS, PASS])
         self.assertEqual(run_data["cleanup"]["status"], CLEANUP_COMPLETE)
+
+
+class ComposeDiskFullCleanupTests(PreflightTestCase):
+    """Tests exercising real _run_isolated when TemporaryFile fails during cleanup (no real Docker)."""
+
+    def test_cli_runs_down_with_devnull_when_cleanup_temp_files_fail_and_exits_3(self):
+        real_temp_file = tempfile.TemporaryFile
+
+        for fail_on_call in (1, 2):
+            with self.subTest(fail_on_cleanup_temp_file=fail_on_call):
+                docker_calls = []
+                in_cleanup = False
+                cleanup_temp_calls = 0
+
+                def fake_popen(argv, **options):
+                    nonlocal in_cleanup
+                    if argv[0] in {"git", "cp"}:
+                        return REAL_POPEN(argv, **options)
+                    if argv[:3] == ["docker", "compose", "up"]:
+                        return FakePopen(argv, returncode=0, **options)
+                    if argv[0] == "curl":
+                        in_cleanup = True
+                        return FakePopen(argv, returncode=0, **options)
+                    docker_calls.append((list(argv), options.get("stdout"), options.get("stderr")))
+                    return FakePopen(argv, returncode=0, **options)
+
+                def fake_compose_temp_file(*args, **kwargs):
+                    nonlocal cleanup_temp_calls
+                    if in_cleanup:
+                        cleanup_temp_calls += 1
+                        if cleanup_temp_calls >= fail_on_call:
+                            raise OSError("No space left on device")
+                    return real_temp_file(*args, **kwargs)
+
+                self.save(asdict(self.plan()))
+                output, errors = io.StringIO(), io.StringIO()
+                with patch("quickstart_replay.runner.subprocess.Popen", side_effect=fake_popen), patch(
+                    "quickstart_replay.compose.subprocess.Popen", side_effect=fake_popen,
+                ), patch("quickstart_replay.compose.TemporaryFile", side_effect=fake_compose_temp_file), patch(
+                    "quickstart_replay.compose.TemporaryDirectory", side_effect=OSError("No space left on device"),
+                ), redirect_stdout(output), redirect_stderr(errors):
+                    status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
+
+                self.assertEqual(status, 3)
+                run_data = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+                project = run_data["compose_project"]
+                self.assertEqual(run_data["status"], PASS)
+                self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+                self.assertIn(recovery_command(project), errors.getvalue())
+                self.assertTrue(
+                    any("capture" in err.lower() or "output" in err.lower() for err in run_data["cleanup"]["errors"]),
+                    run_data["cleanup"]["errors"],
+                )
+                down_calls = [call for call in docker_calls if call[0][:2] == ["docker", "compose"] and "down" in call[0]]
+                self.assertEqual(len(down_calls), 1, f"expected 1 down call, got {docker_calls}")
+                argv, stdout_target, stderr_target = down_calls[0]
+                self.assertIn("-p", argv)
+                self.assertEqual(argv[argv.index("-p") + 1], project)
+                self.assertEqual(stdout_target, subprocess.DEVNULL)
+                self.assertEqual(stderr_target, subprocess.DEVNULL)
+                # Inspections must never discard output or run Popen after TemporaryFile fails.
+                inspect_calls = [call for call in docker_calls if call[0][:2] != ["docker", "compose"]]
+                self.assertEqual(inspect_calls, [])
+
+    def test_timeout_applies_to_down_when_temp_files_fail(self):
+        down_timeout = 0.15
+        spawned = []
+        killpg_calls = []
+        wait_cap_errors = []
+        wait_calls = 0
+        started = time.monotonic()
+
+        def hang(proc, timeout):
+            nonlocal wait_calls
+            wait_calls += 1
+            if timeout is None:
+                wait_cap_errors.append("down waited without a timeout")
+                raise RuntimeError(wait_cap_errors[-1])
+            if wait_calls > 25 or (time.monotonic() - started) > 1.0:
+                wait_cap_errors.append(
+                    f"down exceeded down_timeout={down_timeout}s cap ({wait_calls} waits)"
+                )
+                raise RuntimeError(wait_cap_errors[-1])
+            time.sleep(min(timeout, 0.02))
+            raise subprocess.TimeoutExpired(proc.argv, timeout)
+
+        def fake_popen(argv, **options):
+            proc = FakePopen(argv, wait_hook=hang, **options)
+            spawned.append((list(argv), proc, dict(options)))
+            return proc
+
+        def fake_killpg(pgid, sig):
+            killpg_calls.append((pgid, sig))
+            proc = spawned[0][1]
+            if sig == signal.SIGKILL:
+                proc._done = True
+                return
+            if sig == 0 and proc._done:
+                raise ProcessLookupError(pgid)
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch("quickstart_replay.compose.TemporaryDirectory", side_effect=OSError("No space left on device")),
+            )
+            stack.enter_context(
+                patch("quickstart_replay.compose.TemporaryFile", side_effect=OSError("No space left on device")),
+            )
+            stack.enter_context(patch("quickstart_replay.compose.subprocess.Popen", side_effect=fake_popen))
+            stack.enter_context(patch("quickstart_replay.compose.TERMINATE_GRACE_SECONDS", 0.05))
+            if os.name == "posix":
+                stack.enter_context(patch("quickstart_replay.compose.os.killpg", side_effect=fake_killpg))
+            result = cleanup_compose_project(
+                "quickstart-replay-diskfull-timeout",
+                {"PATH": "/usr/bin"},
+                run_down=True,
+                down_timeout=down_timeout,
+                inspect_timeout=0.15,
+            )
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(wait_cap_errors, [], f"timeout was not enforced: {wait_cap_errors}")
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(result.status, CLEANUP_INCOMPLETE)
+        self.assertEqual(len(spawned), 1)
+        argv, proc, options = spawned[0]
+        self.assertEqual(argv[:4], ["docker", "compose", "-p", "quickstart-replay-diskfull-timeout"])
+        self.assertEqual(options.get("stdout"), subprocess.DEVNULL)
+        self.assertEqual(options.get("stderr"), subprocess.DEVNULL)
+        if os.name == "posix":
+            self.assertIs(options.get("start_new_session"), True)
+            self.assertTrue(killpg_calls)
+            self.assertTrue(all(pgid == proc.pid for pgid, _ in killpg_calls), killpg_calls)
+            signals_sent = [sig for _, sig in killpg_calls]
+            self.assertIn(signal.SIGTERM, signals_sent)
+            self.assertIn(signal.SIGKILL, signals_sent)
+            self.assertLess(signals_sent.index(signal.SIGTERM), signals_sent.index(signal.SIGKILL))
+        else:
+            self.assertTrue(proc.terminated)
+        self.assertTrue(any("timed out" in err for err in result.errors), result.errors)
+        self.assertTrue(
+            any("capture" in err.lower() or "output" in err.lower() for err in result.errors),
+            result.errors,
+        )
 
 
 if __name__ == "__main__":

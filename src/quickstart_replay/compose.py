@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -151,10 +151,14 @@ def run_process_group(
     output_limit: int | None = None,
     stop_event: threading.Event | None = None,
     grace_seconds: float = TERMINATE_GRACE_SECONDS,
-    popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
-    temp_file: Callable[..., object] = TemporaryFile,
+    popen: Callable[..., subprocess.Popen[bytes]] | None = None,
+    temp_file: Callable[..., object] | None = None,
+    allow_devnull_fallback: bool = False,
+    capture_errors: list[str] | None = None,
 ) -> tuple[int | None, bytes, bytes, bool, bool]:
     """Run a command in a new session/group with file-backed output and bounded termination."""
+    actual_popen = subprocess.Popen if popen is None else popen
+    actual_temp_file = TemporaryFile if temp_file is None else temp_file
     started = time.monotonic()
     deadline = started + timeout
     popen_kwargs: dict[str, object] = {
@@ -167,11 +171,25 @@ def run_process_group(
     elif os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
-    with temp_file() as stdout_file, temp_file() as stderr_file:
-        popen_kwargs["stdout"] = stdout_file
-        popen_kwargs["stderr"] = stderr_file
+    with ExitStack() as stack:
+        stdout_file = None
+        stderr_file = None
         try:
-            process = popen(argv, **popen_kwargs)
+            stdout_file = stack.enter_context(actual_temp_file())
+            stderr_file = stack.enter_context(actual_temp_file())
+        except OSError as error:
+            if not allow_devnull_fallback:
+                raise
+            stack.close()
+            stdout_file = None
+            stderr_file = None
+            if capture_errors is not None:
+                capture_errors.append(f"could not capture command output (discarded): {error}")
+
+        popen_kwargs["stdout"] = subprocess.DEVNULL if stdout_file is None else stdout_file
+        popen_kwargs["stderr"] = subprocess.DEVNULL if stderr_file is None else stderr_file
+        try:
+            process = actual_popen(argv, **popen_kwargs)
         except OSError as error:
             raise ProcessStartError(error.errno, error.strerror or str(error), error.filename) from error
 
@@ -200,10 +218,16 @@ def run_process_group(
             terminate_process_tree(process, grace_seconds)
 
         read_size = -1 if output_limit is None else output_limit + 1
-        stdout_file.seek(0)
-        stdout_bytes = stdout_file.read(read_size)
-        stderr_file.seek(0)
-        stderr_bytes = stderr_file.read(read_size)
+        if stdout_file is None:
+            stdout_bytes = b""
+        else:
+            stdout_file.seek(0)
+            stdout_bytes = stdout_file.read(read_size)
+        if stderr_file is None:
+            stderr_bytes = b""
+        else:
+            stderr_file.seek(0)
+            stderr_bytes = stderr_file.read(read_size)
 
     return process.returncode, stdout_bytes, stderr_bytes, timed_out, interrupted
 
@@ -233,7 +257,8 @@ def cleanup_compose_project(
 
     try:
         with _cleanup_workdir(checkout, errors, remaining) as workdir:
-            down_error, benign_no_config = _run_compose_down(project, workdir, env, down_timeout)
+            down_error, benign_no_config, down_capture_errors = _run_compose_down(project, workdir, env, down_timeout)
+            errors.extend(down_capture_errors)
             if down_error is not None and not benign_no_config:
                 errors.append(down_error)
 
@@ -241,7 +266,10 @@ def cleanup_compose_project(
             remaining.update(inspected)
 
             if has_remaining(remaining):
-                retry_error, retry_benign = _run_compose_down(project, workdir, env, down_timeout)
+                retry_error, retry_benign, retry_capture_errors = _run_compose_down(
+                    project, workdir, env, down_timeout,
+                )
+                errors.extend(retry_capture_errors)
                 if retry_error is not None and not retry_benign:
                     errors.append(retry_error)
                 inspected, inspect_errors = _inspect_remaining(project, workdir, env, inspect_timeout)
@@ -317,22 +345,25 @@ def _run_compose_down(
     workdir: Path,
     env: dict[str, str],
     timeout: float,
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, bool, list[str]]:
     argv = ["docker", "compose", "-p", project, "down", "--volumes", "--rmi", "local", "--timeout", "10"]
     try:
         completed = _run_isolated(argv, workdir, env, timeout)
-    except subprocess.TimeoutExpired:
-        return f"docker compose down timed out after {timeout} seconds", False
+    except subprocess.TimeoutExpired as error:
+        capture_errors = list(getattr(error, "capture_errors", ()))
+        return f"docker compose down timed out after {timeout} seconds", False, capture_errors
     except Exception as error:
-        return f"could not run docker compose down: {error}", False
+        capture_errors = list(getattr(error, "capture_errors", ()))
+        return f"could not run docker compose down: {error}", False, capture_errors
 
+    capture_errors = list(getattr(completed, "capture_errors", ()))
     if completed.returncode == 0:
-        return None, False
+        return None, False, capture_errors
 
     detail = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
     if "no configuration file provided" in detail.lower():
-        return detail, True
-    return f"docker compose down failed (exit {completed.returncode}): {detail or 'no details'}", False
+        return detail, True, capture_errors
+    return f"docker compose down failed (exit {completed.returncode}): {detail or 'no details'}", False, capture_errors
 
 
 def _inspect_remaining(
@@ -378,9 +409,21 @@ def _run_isolated(
     env: dict[str, str],
     timeout: float,
 ) -> subprocess.CompletedProcess[bytes]:
+    is_down = argv[:2] == ["docker", "compose"] and "down" in argv
+    capture_errors: list[str] = []
     returncode, stdout, stderr, timed_out, _ = run_process_group(
-        argv, workdir, env, timeout, grace_seconds=TERMINATE_GRACE_SECONDS,
+        argv,
+        workdir,
+        env,
+        timeout,
+        grace_seconds=TERMINATE_GRACE_SECONDS,
+        allow_devnull_fallback=is_down,
+        capture_errors=capture_errors if is_down else None,
     )
     if timed_out:
-        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
-    return subprocess.CompletedProcess(argv, returncode if returncode is not None else 1, stdout, stderr)
+        error = subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+        error.capture_errors = capture_errors
+        raise error
+    completed = subprocess.CompletedProcess(argv, returncode if returncode is not None else 1, stdout, stderr)
+    completed.capture_errors = capture_errors
+    return completed
