@@ -5,28 +5,50 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
+from .compose import (
+    CleanupResult,
+    POLL_INTERVAL,
+    ProcessStartError,
+    REAP_TIMEOUT,
+    TERMINATE_GRACE_SECONDS,
+    compose_project_name,
+    is_compose_up,
+    pending_cleanup,
+    run_process_group,
+)
 from .plan import Plan, PlanBlocked, Step, build_plan, run_git
 
 PASS = "PASS"
 FAIL = "FAIL"
+ERROR = "ERROR"
 PENDING = "PENDING"
 EXIT_CODE = "exit_code"
 TIMEOUT = "timeout"
 RUN_TIMEOUT = "run_timeout"
 START_ERROR = "start_error"
+INTERRUPTED = "interrupted"
+INTERNAL_ERROR = "internal_error"
 DEFAULT_STEP_TIMEOUT = 300
 DEFAULT_RUN_TIMEOUT = 600
 OUTPUT_LIMIT = 64 * 1024
+
+HANDLED_SIGNALS = tuple(
+    getattr(signal, name)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP")
+    if hasattr(signal, name)
+)
 
 
 @dataclass
@@ -49,6 +71,7 @@ class StepResult:
 class RunResult:
     schema_version: int
     run_id: str
+    compose_project: str
     status: str
     commit: str
     readme: str
@@ -56,6 +79,67 @@ class RunResult:
     profile: str
     steps: list[StepResult]
     first_failure: dict[str, object] | None
+    cleanup: CleanupResult
+    interrupted: bool = False
+
+
+class RunInterrupted(Exception):
+    """Raised when a termination signal arrives during preflight."""
+
+
+class SignalController:
+    """Capture termination signals during preflight/execution and ignore them during cleanup."""
+
+    def __init__(self) -> None:
+        self.interrupted = threading.Event()
+        self.signal_number: int | None = None
+        self._phase = "preflight"
+        self._previous: dict[int, object] = {}
+
+    def enter_execution(self) -> None:
+        self._phase = "execution"
+
+    def enter_cleanup(self) -> bool:
+        """Transition atomically to cleanup and return whether a signal arrived before cleanup."""
+        self._phase = "cleanup"
+        return self.interrupted.is_set()
+
+    def _handle(self, signum: int, _frame: object) -> None:
+        if self._phase == "cleanup":
+            return
+        if self.signal_number is None:
+            self.signal_number = signum
+        self.interrupted.set()
+        if self._phase == "preflight":
+            self._phase = "cleanup"
+            raise RunInterrupted(signum)
+
+    def __enter__(self) -> "SignalController":
+        for sig in HANDLED_SIGNALS:
+            self._previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._handle)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for sig, previous in self._previous.items():
+            signal.signal(sig, previous)
+        self._previous.clear()
+
+
+def new_run_id() -> str:
+    return uuid.uuid4().hex
+
+
+def attempted_compose_up(result: RunResult) -> bool:
+    for step in result.steps:
+        if not is_compose_up(step.argv):
+            continue
+        if step.status == PENDING:
+            continue
+        if step.cause == RUN_TIMEOUT and step.elapsed_seconds == 0.0:
+            continue
+        return True
+    return False
 
 
 def execute_plan(
@@ -64,12 +148,17 @@ def execute_plan(
     *,
     step_timeout: float = DEFAULT_STEP_TIMEOUT,
     run_timeout: float = DEFAULT_RUN_TIMEOUT,
+    run_id: str | None = None,
+    compose_project: str | None = None,
+    stop_event: threading.Event | None = None,
 ) -> RunResult:
-    """Run the planned commands in source order and stop at the first failure."""
+    """Run the planned commands in source order and stop at the first failure or interruption."""
     if step_timeout <= 0 or run_timeout <= 0:
         raise ValueError("timeouts must be positive numbers of seconds")
 
-    env = _tool_environment()
+    actual_run_id = run_id or new_run_id()
+    project = compose_project or compose_project_name(actual_run_id)
+    env = _tool_environment() | {"COMPOSE_PROJECT_NAME": project}
     deadline = time.monotonic() + run_timeout
     cwd = "."
     results: list[StepResult] = []
@@ -77,6 +166,11 @@ def execute_plan(
     for index, step in enumerate(plan.steps, 1):
         result = StepResult(f"{index:02d}", step.line, step.argv, cwd, PENDING, expected_status=step.expected_status)
         results.append(result)
+        if stop_event is not None and stop_event.is_set():
+            result.status, result.cause = ERROR, INTERRUPTED
+            if step.argv[0] == "cd":
+                cwd = _change_directory(cwd, step.argv[1])
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             result.status, result.cause = FAIL, RUN_TIMEOUT
@@ -88,13 +182,29 @@ def execute_plan(
             cwd = _change_directory(cwd, step.argv[1])
             result.status = PASS
             continue
-        step_result = _run_step(checkout / cwd, step, result, env, timeout=min(step_timeout, remaining))
+        try:
+            if stop_event is None:
+                step_result = _run_step(checkout / cwd, step, result, env, timeout=min(step_timeout, remaining))
+            else:
+                step_result = _run_step(
+                    checkout / cwd, step, result, env, timeout=min(step_timeout, remaining), stop_event=stop_event,
+                )
+        except Exception as error:
+            _, stderr, truncated = _capture(None, str(error).encode("utf-8"))
+            step_result = replace(
+                result,
+                status=ERROR,
+                exit_code=None,
+                cause=INTERNAL_ERROR,
+                stderr=stderr,
+                output_truncated=truncated,
+            )
         if step_result.cause == TIMEOUT and remaining < step_timeout:
             step_result = replace(step_result, cause=RUN_TIMEOUT)
         results[-1] = step_result
-        if step_result.status == FAIL:
+        if step_result.status in {FAIL, ERROR}:
             break
-    # Steps after the failure were never attempted; keep them so the report accounts for every line.
+    # Steps after the failure or interruption were never attempted; keep them so the report accounts for every line.
     for later, later_step in enumerate(plan.steps[index:], index + 1):
         results.append(
             StepResult(
@@ -105,20 +215,33 @@ def execute_plan(
         if later_step.argv[0] == "cd":
             cwd = _change_directory(cwd, later_step.argv[1])
 
-    failure = next((result for result in results if result.status == FAIL), None)
-    first_failure = None if failure is None else {
-        "step": failure.step, "line": failure.line, "exit_code": failure.exit_code, "cause": failure.cause,
-    }
+    interrupted_step = next((step_res for step_res in results if step_res.status == ERROR), None)
+    failure = next((step_res for step_res in results if step_res.status == FAIL), None)
+    if interrupted_step is not None:
+        status = ERROR
+        first_failure = None
+    elif failure is not None:
+        status = FAIL
+        first_failure = {
+            "step": failure.step, "line": failure.line, "exit_code": failure.exit_code, "cause": failure.cause,
+        }
+    else:
+        status = PASS
+        first_failure = None
+
     return RunResult(
         schema_version=1,
-        run_id=uuid.uuid4().hex,
-        status=FAIL if failure is not None else PASS,
+        run_id=actual_run_id,
+        compose_project=project,
+        status=status,
         commit=plan.commit,
         readme=plan.readme,
         readme_sha256=plan.readme_sha256,
         profile=plan.profile,
         steps=results,
         first_failure=first_failure,
+        cleanup=pending_cleanup(project),
+        interrupted=any(step_res.cause == INTERRUPTED for step_res in results),
     )
 
 
@@ -134,31 +257,54 @@ def _change_directory(cwd: str, path: str) -> str:
     return "/".join(parts) or "."
 
 
-def _run_step(directory: Path, step: Step, result: StepResult, env: dict[str, str], timeout: float) -> StepResult:
+def _run_step(
+    directory: Path,
+    step: Step,
+    result: StepResult,
+    env: dict[str, str],
+    timeout: float,
+    *,
+    stop_event: threading.Event | None = None,
+) -> StepResult:
     started = time.monotonic()
     try:
-        completed = subprocess.run(
-            step.argv, cwd=directory, env=env, capture_output=True, check=False, timeout=timeout,
+        returncode, stdout_bytes, stderr_bytes, timed_out, interrupted = run_process_group(
+            step.argv,
+            directory,
+            env,
+            timeout,
+            output_limit=OUTPUT_LIMIT,
+            stop_event=stop_event,
+            grace_seconds=TERMINATE_GRACE_SECONDS,
+            popen=subprocess.Popen,
+            temp_file=TemporaryFile,
         )
-    except subprocess.TimeoutExpired as error:
-        stdout, stderr, truncated = _capture(error.stdout, error.stderr)
-        return replace(
-            result, status=FAIL, cause=TIMEOUT, elapsed_seconds=time.monotonic() - started,
-            stdout=stdout, stderr=stderr, output_truncated=truncated,
-        )
-    except OSError as error:
-        _, stderr, truncated = _capture(None, str(error).encode("utf-8"))
+    except ProcessStartError as error:
+        cause_error = error.__cause__ if error.__cause__ is not None else error
+        _, stderr, truncated = _capture(None, str(cause_error).encode("utf-8"))
         return replace(
             result, status=FAIL, cause=START_ERROR, elapsed_seconds=time.monotonic() - started,
             stderr=stderr, output_truncated=truncated,
         )
-    stdout, stderr, truncated = _capture(completed.stdout, completed.stderr)
+
+    elapsed = time.monotonic() - started
+    stdout, stderr, truncated = _capture(stdout_bytes, stderr_bytes)
+    if interrupted:
+        return replace(
+            result, status=ERROR, exit_code=None, cause=INTERRUPTED, elapsed_seconds=elapsed,
+            stdout=stdout, stderr=stderr, output_truncated=truncated,
+        )
+    if timed_out:
+        return replace(
+            result, status=FAIL, exit_code=None, cause=TIMEOUT, elapsed_seconds=elapsed,
+            stdout=stdout, stderr=stderr, output_truncated=truncated,
+        )
     return replace(
         result,
-        status=PASS if completed.returncode == 0 else FAIL,
-        exit_code=completed.returncode,
-        cause=None if completed.returncode == 0 else EXIT_CODE,
-        elapsed_seconds=time.monotonic() - started,
+        status=PASS if returncode == 0 else FAIL,
+        exit_code=returncode,
+        cause=None if returncode == 0 else EXIT_CODE,
+        elapsed_seconds=elapsed,
         stdout=stdout, stderr=stderr, output_truncated=truncated,
     )
 
