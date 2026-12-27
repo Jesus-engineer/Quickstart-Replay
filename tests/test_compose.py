@@ -463,6 +463,177 @@ class ComposeRunIntegrationUnitTests(PreflightTestCase):
         self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
         self.assertEqual(len(run_data["cleanup"]["remaining"]["checkout"]), 1)
 
+    def test_checkout_deletion_runtime_error_after_pass_exits_3_and_records_incomplete_cleanup(self):
+        created_dirs = []
+
+        class FailingCleanupTemporaryDirectory(tempfile.TemporaryDirectory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_dirs.append(Path(self.name))
+
+            def __exit__(self, exc, value, tb):
+                super().__exit__(exc, value, tb)
+                raise RuntimeError("cannot remove temporary checkout")
+
+        with patch("quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertNotIn("PASS:", output)
+        self.assertEqual(len(created_dirs), 1)
+        checkout_path = str(created_dirs[0] / "checkout")
+        self.assertFalse(created_dirs[0].exists())
+        self.assertIn(checkout_path, errors)
+        self.assertIn("RuntimeError: cannot remove temporary checkout", errors)
+        self.assertNotIn("Traceback", errors)
+
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], PASS)
+        self.assertIsNone(run_data["first_failure"])
+        self.assertEqual([step["status"] for step in run_data["steps"]], [PASS, PASS, PASS])
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        self.assertEqual(run_data["cleanup"]["remaining"]["checkout"], [checkout_path])
+        self.assertEqual(run_data["cleanup"]["errors"], ["checkout cleanup: RuntimeError: cannot remove temporary checkout"])
+
+    def test_checkout_deletion_runtime_error_after_fail_preserves_fail_and_first_failure(self):
+        self.compose_exit, self.compose_stderr = 1, b"boom"
+        created_dirs = []
+
+        class FailingCleanupTemporaryDirectory(tempfile.TemporaryDirectory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_dirs.append(Path(self.name))
+
+            def __exit__(self, exc, value, tb):
+                super().__exit__(exc, value, tb)
+                raise RuntimeError("cannot remove temporary checkout")
+
+        with patch("quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(len(created_dirs), 1)
+        checkout_path = str(created_dirs[0] / "checkout")
+        self.assertFalse(created_dirs[0].exists())
+        self.assertIn("FAIL:", errors)
+        self.assertIn(checkout_path, errors)
+        self.assertIn("RuntimeError: cannot remove temporary checkout", errors)
+        self.assertNotIn("Traceback", errors)
+
+        run_data = self.read_json("run.json")
+        self.assertEqual(run_data["status"], FAIL)
+        self.assertEqual(run_data["first_failure"], {"step": "02", "line": 5, "exit_code": 1, "cause": "exit_code"})
+        self.assertEqual(run_data["cleanup"]["status"], CLEANUP_INCOMPLETE)
+        self.assertEqual(run_data["cleanup"]["remaining"]["checkout"], [checkout_path])
+        self.assertEqual(run_data["cleanup"]["errors"], ["checkout cleanup: RuntimeError: cannot remove temporary checkout"])
+
+    def test_checkout_deletion_runtime_error_after_blocked_preflight_exits_3_without_run_json(self):
+        from quickstart_replay.plan import PlanBlocked
+
+        created_dirs = []
+
+        class FailingCleanupTemporaryDirectory(tempfile.TemporaryDirectory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_dirs.append(Path(self.name))
+
+            def __exit__(self, exc, value, tb):
+                super().__exit__(exc, value, tb)
+                raise RuntimeError("cannot remove preflight checkout")
+
+        with patch("quickstart_replay.runner._check_compose", side_effect=PlanBlocked("Docker Compose is unavailable")), patch(
+            "quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory,
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(len(created_dirs), 1)
+        self.assertFalse(created_dirs[0].exists())
+        self.assertFalse((self.out / "run.json").exists())
+        self.assertFalse((self.out / "preflight.json").exists())
+        self.assertNotIn("Traceback", errors)
+        self.assertEqual(errors, "ERROR: preflight checkout: RuntimeError: cannot remove preflight checkout\n")
+
+    def test_checkout_deletion_runtime_error_after_preflight_write_failure_includes_checkout_path(self):
+        created_dirs = []
+
+        class FailingCleanupTemporaryDirectory(tempfile.TemporaryDirectory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_dirs.append(Path(self.name))
+
+            def __exit__(self, exc, value, tb):
+                super().__exit__(exc, value, tb)
+                raise RuntimeError("cannot remove checkout after write failure")
+
+        with patch("quickstart_replay.cli._safe_write_json", return_value=3), patch(
+            "quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory,
+        ):
+            status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(len(created_dirs), 1)
+        checkout_path = str(created_dirs[0] / "checkout")
+        self.assertFalse(created_dirs[0].exists())
+        self.assertFalse((self.out / "run.json").exists())
+        self.assertNotIn("Traceback", errors)
+        self.assertIn("ERROR: checkout cleanup: RuntimeError: cannot remove checkout after write failure", errors)
+        self.assertIn(checkout_path, errors)
+
+    def test_checkout_deletion_oserror_preserves_exact_messages_with_and_without_cleanup(self):
+        from quickstart_replay.plan import PlanBlocked
+
+        created_dirs = []
+
+        class FailingCleanupTemporaryDirectory(tempfile.TemporaryDirectory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_dirs.append(Path(self.name))
+
+            def __exit__(self, exc, value, tb):
+                super().__exit__(exc, value, tb)
+                raise PermissionError("cannot remove temporary checkout")
+
+        with self.subTest(case="with_cleanup"):
+            with patch("quickstart_replay.cli.new_run_id", return_value="oserrorcleanup"), patch(
+                "quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory,
+            ):
+                status, output, errors = self.run_cli()
+
+            self.assertEqual(status, 3)
+            checkout_path = str(created_dirs[-1] / "checkout")
+            self.assertFalse(created_dirs[-1].exists())
+            project = "quickstart-replay-oserrorcleanup"
+            self.assertEqual(
+                errors,
+                f"ERROR: cleanup incomplete for project {project}; "
+                f"remaining: checkout={checkout_path}; "
+                "errors: checkout cleanup: cannot remove temporary checkout; "
+                f"recovery: {recovery_command(project)}\n",
+            )
+            run_data = self.read_json("run.json")
+            self.assertEqual(run_data["cleanup"]["errors"], ["checkout cleanup: cannot remove temporary checkout"])
+
+        with self.subTest(case="without_cleanup_preflight_blocked"):
+            with patch("quickstart_replay.runner._check_compose", side_effect=PlanBlocked("Docker Compose is unavailable")), patch(
+                "quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory,
+            ):
+                status, output, errors = self.run_cli()
+
+            self.assertEqual(status, 3)
+            self.assertFalse(created_dirs[-1].exists())
+            self.assertEqual(errors, "ERROR: preflight checkout: cannot remove temporary checkout\n")
+
+        with self.subTest(case="without_cleanup_preflight_write_failure"):
+            with patch("quickstart_replay.cli._safe_write_json", return_value=3), patch(
+                "quickstart_replay.runner.TemporaryDirectory", FailingCleanupTemporaryDirectory,
+            ):
+                status, output, errors = self.run_cli()
+
+            self.assertEqual(status, 3)
+            self.assertFalse(created_dirs[-1].exists())
+            self.assertEqual(errors, "ERROR: checkout cleanup: cannot remove temporary checkout\n")
+
     def test_start_error_and_timeouts_all_run_cleanup_when_compose_up_was_attempted(self):
         self.compose_error = lambda argv, options: FileNotFoundError(2, "No such file", argv[0])
         status, _, _ = self.run_cli()

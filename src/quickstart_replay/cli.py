@@ -176,12 +176,13 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
                 return 3
             print(f"BLOCKED: preflight: {error}", file=sys.stderr)
             return 2
-        except OSError as error:
+        except Exception as error:
+            detail = str(error) if isinstance(error, OSError) else f"{type(error).__name__}: {error}"
             if stage == "checkout cleanup" and cleanup is not None:
                 remaining = {kind: list(items) for kind, items in cleanup.remaining.items()}
                 if checkout_path is not None:
                     remaining.setdefault("checkout", []).append(str(checkout_path))
-                errors = [*cleanup.errors, f"checkout cleanup: {error}"]
+                errors = [*cleanup.errors, f"checkout cleanup: {detail}"]
                 cleanup = CleanupResult(
                     status=CLEANUP_INCOMPLETE,
                     project=project,
@@ -194,7 +195,10 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
                     if update_status != 0:
                         write_status = update_status
             else:
-                print(f"ERROR: {stage}: {error}", file=sys.stderr)
+                message = f"ERROR: {stage}: {detail}"
+                if not isinstance(error, OSError) and checkout_path is not None:
+                    message = f"{message} (checkout: {checkout_path})"
+                print(message, file=sys.stderr)
                 return 3
 
     if internal_error is not None:
