@@ -116,6 +116,11 @@ class PlanTests(RepositoryTestCase):
             ("cd ../..", "escapes the checkout"),
             ("cp 'source file' ../.git/config", "Git metadata"),
             ("docker compose up --privileged", "unsupported docker compose up argument"),
+            ("docker compose up web", "unsupported docker compose up argument"),
+            ("docker compose up -d web", "unsupported docker compose up argument"),
+            ("docker compose up --profile", "unsupported docker compose up argument"),
+            ("docker compose up --profile dbg", "unsupported docker compose up argument"),
+            ("docker compose --profile dbg up", "expected cd, cp, docker compose up, or curl"),
             ("docker compose up --wait-timeout=0", "positive integer"),
             ("curl http://example.com/health", "explicit loopback"),
             ("curl -L http://localhost/health", "accepts only"),
@@ -265,16 +270,225 @@ class PreflightTests(PreflightTestCase):
                     self.fail("Windows was accepted for linux-bash")
 
     def test_compose_probe_instantiates_no_services(self):
-        with patch("quickstart_replay.runner.subprocess.run") as run:
-            run.return_value.stdout = b"v5.7.1\n"
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(list(argv))
+            if argv[:3] == ["docker", "compose", "version"]:
+                return SimpleNamespace(returncode=0, stdout=b"v5.7.1\n", stderr=b"")
+            if argv[:3] == ["docker", "compose", "config"]:
+                payload = {
+                    "services": {
+                        "probe": {
+                            "build": {"context": "/tmp/probe/x"},
+                            "volumes": [
+                                {"type": "bind", "source": "/tmp/probe/x", "target": "/a"},
+                                {"type": "bind", "source": "/home/user/x", "target": "/b"},
+                            ],
+                        },
+                    },
+                }
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode("utf-8"), stderr=b"")
+            if argv[:3] == ["docker", "context", "inspect"]:
+                payload = [{"Endpoints": {"docker": {"Host": "unix:///var/run/docker.sock"}}}]
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode("utf-8"), stderr=b"")
+            raise AssertionError(f"unexpected command: {argv}")
+
+        with patch("quickstart_replay.runner.subprocess.run", side_effect=fake_run):
             _check_compose(self.scratch, {"PATH": "/usr/bin"})
-        self.assertEqual(run.call_args.args[0], ["docker", "compose", "version", "--short"])
+
+        self.assertEqual(
+            seen,
+            [
+                ["docker", "compose", "version", "--short"],
+                ["docker", "compose", "config", "--format", "json"],
+                ["docker", "context", "inspect"],
+            ],
+        )
 
     def test_compose_v1_is_rejected(self):
         with patch("quickstart_replay.runner.subprocess.run") as run:
             run.return_value.stdout = b"1.29.2\n"
-            with self.assertRaisesRegex(PlanBlocked, "Docker Compose v2 or later is required"):
+            with self.assertRaisesRegex(PlanBlocked, "Docker Compose 2.24.0 or later is required; found 1.29.2"):
                 _check_compose(self.scratch, {"PATH": "/usr/bin"})
+
+    def test_preflight_blocks_compose_versions_below_2_24_0_or_unreadable(self):
+        real_run = subprocess.run
+        self.save(asdict(self.plan()))
+        cases = (
+            ("2.9.0", "found 2.9.0"),
+            ("2.23.3", "found 2.23.3"),
+            ("not-a-version\nextra detail line", "not-a-version extra detail line"),
+        )
+        for raw_version, expected_fragment in cases:
+            def fake_run(argv, **kwargs):
+                if argv[0] == "git":
+                    return real_run(argv, **kwargs)
+                if argv[:3] == ["docker", "compose", "version"]:
+                    return SimpleNamespace(returncode=0, stdout=f"{raw_version}\n".encode("utf-8"), stderr=b"")
+                raise AssertionError(f"unexpected command after rejected version: {argv}")
+
+            with self.subTest(version=raw_version), patch(
+                "quickstart_replay.runner._check_compose", side_effect=_check_compose,
+            ), patch(
+                "quickstart_replay.runner.subprocess.run", side_effect=fake_run,
+            ), patch("quickstart_replay.cli.execute_plan") as exec_plan, redirect_stderr(io.StringIO()) as errors:
+                status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
+
+            self.assertEqual(status, 2)
+            err_text = errors.getvalue()
+            self.assertIn("Docker Compose 2.24.0 or later is required", err_text)
+            self.assertIn(expected_fragment, err_text)
+            self.assertEqual(len(err_text.strip().splitlines()), 1)
+            self.assertFalse((self.out / "run.json").exists())
+            exec_plan.assert_not_called()
+
+    def test_preflight_accepts_compose_versions_2_24_0_and_later(self):
+        valid_probe = {
+            "services": {
+                "probe": {
+                    "build": {"context": "/tmp/probe/x"},
+                    "volumes": [
+                        {"type": "bind", "source": "/tmp/probe/x", "target": "/a"},
+                        {"type": "bind", "source": "/home/user/x", "target": "/b"},
+                    ],
+                },
+            },
+        }
+        valid_ctx = [{"Endpoints": {"docker": {"Host": "unix:///var/run/docker.sock"}}}]
+        for accepted in ("2.24.0", "2.38.2", "5.7.1", "v2.38.2", "2.24.6-desktop.1"):
+            def fake_run(argv, **kwargs):
+                if argv[:3] == ["docker", "compose", "version"]:
+                    return SimpleNamespace(returncode=0, stdout=f"{accepted}\n".encode("utf-8"), stderr=b"")
+                if argv[:3] == ["docker", "compose", "config"]:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(valid_probe).encode("utf-8"), stderr=b"")
+                if argv[:3] == ["docker", "context", "inspect"]:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(valid_ctx).encode("utf-8"), stderr=b"")
+                raise AssertionError(f"unexpected command: {argv}")
+
+            with self.subTest(version=accepted), patch("quickstart_replay.runner.subprocess.run", side_effect=fake_run):
+                _check_compose(self.scratch, {"PATH": "/usr/bin"})
+
+    def test_preflight_blocks_unsupported_compose_config_json(self):
+        real_run = subprocess.run
+        self.save(asdict(self.plan()))
+        for config_result in (
+            SimpleNamespace(returncode=1, stdout=b"", stderr=b"unknown flag: --format"),
+            SimpleNamespace(returncode=0, stdout=b"not-json", stderr=b""),
+            SimpleNamespace(returncode=0, stdout=b"{}", stderr=b""),
+        ):
+            def fake_run(argv, **kwargs):
+                if argv[0] == "git":
+                    return real_run(argv, **kwargs)
+                if argv[:3] == ["docker", "compose", "version"]:
+                    return SimpleNamespace(returncode=0, stdout=b"v2.24.0\n", stderr=b"")
+                if argv[:3] == ["docker", "compose", "config"]:
+                    return config_result
+                raise AssertionError(f"unexpected command: {argv}")
+
+            with self.subTest(config_result=config_result), patch(
+                "quickstart_replay.runner._check_compose", side_effect=_check_compose,
+            ), patch(
+                "quickstart_replay.runner.subprocess.run", side_effect=fake_run,
+            ), patch("quickstart_replay.cli.execute_plan") as exec_plan, redirect_stderr(io.StringIO()) as errors:
+                status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
+
+            self.assertEqual(status, 2)
+            self.assertIn(
+                "this Docker Compose version (v2.24.0) does not support `config --format json`; upgrade it",
+                errors.getvalue(),
+            )
+            self.assertFalse((self.out / "run.json").exists())
+            exec_plan.assert_not_called()
+
+    def test_preflight_blocks_unresolved_paths_in_compose_config_json(self):
+        real_run = subprocess.run
+        self.save(asdict(self.plan()))
+        cases = (
+            ("build.context", "./x", "/tmp/probe/x", "/home/user/x"),
+            ("relative bind", "/tmp/probe/x", "./x", "/home/user/x"),
+            ("tilde bind", "/tmp/probe/x", "/tmp/probe/x", "~/x"),
+        )
+        for label, build_ctx, bind_rel, bind_tilde in cases:
+            payload = {
+                "services": {
+                    "probe": {
+                        "build": {"context": build_ctx},
+                        "volumes": [
+                            {"type": "bind", "source": bind_rel, "target": "/a"},
+                            {"type": "bind", "source": bind_tilde, "target": "/b"},
+                        ],
+                    },
+                },
+            }
+
+            def fake_run(argv, **kwargs):
+                if argv[0] == "git":
+                    return real_run(argv, **kwargs)
+                if argv[:3] == ["docker", "compose", "version"]:
+                    return SimpleNamespace(returncode=0, stdout=b"v2.24.0\n", stderr=b"")
+                if argv[:3] == ["docker", "compose", "config"]:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode("utf-8"), stderr=b"")
+                raise AssertionError(f"unexpected command: {argv}")
+
+            with self.subTest(label=label), patch(
+                "quickstart_replay.runner._check_compose", side_effect=_check_compose,
+            ), patch(
+                "quickstart_replay.runner.subprocess.run", side_effect=fake_run,
+            ), patch("quickstart_replay.cli.execute_plan") as exec_plan, redirect_stderr(io.StringIO()) as errors:
+                status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
+
+            self.assertEqual(status, 2)
+            self.assertIn(
+                "this Docker Compose version (v2.24.0) does not resolve paths in `config --format json`; upgrade it",
+                errors.getvalue(),
+            )
+            self.assertFalse((self.out / "run.json").exists())
+            exec_plan.assert_not_called()
+
+    def test_preflight_blocks_remote_or_uninspectable_docker_context(self):
+        real_run = subprocess.run
+        self.save(asdict(self.plan()))
+        valid_probe = {
+            "services": {
+                "probe": {
+                    "build": {"context": "/tmp/probe/x"},
+                    "volumes": [
+                        {"type": "bind", "source": "/tmp/probe/x", "target": "/a"},
+                        {"type": "bind", "source": "/home/user/x", "target": "/b"},
+                    ],
+                },
+            },
+        }
+        cases = (
+            ("tcp", SimpleNamespace(returncode=0, stdout=json.dumps([{"Endpoints": {"docker": {"Host": "tcp://10.0.0.5:2376"}}}]).encode("utf-8"), stderr=b"")),
+            ("ssh", SimpleNamespace(returncode=0, stdout=json.dumps([{"Endpoints": {"docker": {"Host": "ssh://user@host"}}}]).encode("utf-8"), stderr=b"")),
+            ("inspect_error", SimpleNamespace(returncode=1, stdout=b"", stderr=b"context error")),
+        )
+        for label, inspect_result in cases:
+            def fake_run(argv, **kwargs):
+                if argv[0] == "git":
+                    return real_run(argv, **kwargs)
+                if argv[:3] == ["docker", "compose", "version"]:
+                    return SimpleNamespace(returncode=0, stdout=b"v2.38.2\n", stderr=b"")
+                if argv[:3] == ["docker", "compose", "config"]:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(valid_probe).encode("utf-8"), stderr=b"")
+                if argv[:3] == ["docker", "context", "inspect"]:
+                    return inspect_result
+                raise AssertionError(f"unexpected command: {argv}")
+
+            with self.subTest(label=label), patch(
+                "quickstart_replay.runner._check_compose", side_effect=_check_compose,
+            ), patch(
+                "quickstart_replay.runner.subprocess.run", side_effect=fake_run,
+            ), patch("quickstart_replay.cli.execute_plan") as exec_plan, redirect_stderr(io.StringIO()) as errors:
+                status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out)])
+
+            self.assertEqual(status, 2)
+            self.assertIn("BLOCKED: preflight:", errors.getvalue())
+            self.assertIn("unix://", errors.getvalue())
+            self.assertFalse((self.out / "run.json").exists())
+            exec_plan.assert_not_called()
 
 
 if __name__ == "__main__":

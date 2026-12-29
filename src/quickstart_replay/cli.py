@@ -19,6 +19,8 @@ from .compose import (
 )
 from .plan import PlanBlocked, build_plan
 from .runner import (
+    BLOCKED,
+    COMPOSE_CONFIG,
     DEFAULT_RUN_TIMEOUT,
     DEFAULT_STEP_TIMEOUT,
     ERROR,
@@ -40,7 +42,7 @@ from .runner import (
     prepare_run,
 )
 
-EXIT_CODES = {PASS: 0, FAIL: 1, ERROR: 3}
+EXIT_CODES = {PASS: 0, FAIL: 1, BLOCKED: 2, ERROR: 3}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -143,7 +145,7 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
                         else:
                             result = replace(result, status=ERROR, first_failure=None, interrupted=True)
                     write_status = _safe_write_json(out / "run.json", asdict(result))
-                    if result.status == FAIL:
+                    if result.status in {FAIL, BLOCKED}:
                         print(_summary(result), file=sys.stderr)
                 except Exception as error:
                     internal_error = f"{stage}: {error}"
@@ -223,6 +225,12 @@ def _run(plan_path: Path, out: Path, step_timeout: int, run_timeout: int) -> int
 def _summary(result: RunResult) -> str:
     if result.status == PASS:
         return f"PASS: {len(result.steps)} steps completed for {result.commit}"
+    if result.status == BLOCKED:
+        blocked_step = next((step for step in result.steps if step.status == BLOCKED), None)
+        if blocked_step is not None:
+            reasons = "; ".join(line.strip() for line in blocked_step.stderr.splitlines() if line.strip())
+            return f"BLOCKED: {result.readme}:{blocked_step.line}: {join_arguments(blocked_step.argv)}: {reasons}"
+        return f"BLOCKED: run blocked for {result.commit}"
     if result.status == ERROR:
         error_step = next((step for step in result.steps if step.status == ERROR), None)
         if error_step is not None and error_step.cause == INTERRUPTED:
@@ -243,6 +251,7 @@ def _summary(result: RunResult) -> str:
         TIMEOUT: "timed out",
         START_ERROR: "could not be started",
         EXIT_CODE: f"exited with status {step.exit_code}",
+        COMPOSE_CONFIG: f"compose config exited with status {step.exit_code}",
     }
     return f"FAIL: {result.readme}:{step.line}: {join_arguments(step.argv)} {reasons[step.cause]}"
 

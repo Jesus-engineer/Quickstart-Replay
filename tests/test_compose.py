@@ -262,6 +262,10 @@ class ComposeRunIntegrationUnitTests(PreflightTestCase):
         def fake_popen(argv, **options):
             if argv[0] in {"git", "cp"}:
                 return REAL_POPEN(argv, **options)
+            if argv[:3] == ["docker", "compose", "config"]:
+                return FakePopen(argv, returncode=0, out_bytes=b'{"services": {}}', **options)
+            if argv[:2] in (["docker", "ps"], ["docker", "network"], ["docker", "volume"], ["docker", "image"]):
+                return FakePopen(argv, returncode=0, out_bytes=b"", **options)
             self.step_calls.append(list(argv))
             self.step_envs.append(dict(options.get("env") or {}))
             if argv[:3] == ["docker", "compose", "up"]:
@@ -962,6 +966,10 @@ class ComposeDiskFullCleanupTests(PreflightTestCase):
                     nonlocal in_cleanup
                     if argv[0] in {"git", "cp"}:
                         return REAL_POPEN(argv, **options)
+                    if argv[:3] == ["docker", "compose", "config"]:
+                        return FakePopen(argv, returncode=0, out_bytes=b'{"services": {}}', **options)
+                    if not in_cleanup and argv[:2] in (["docker", "ps"], ["docker", "network"], ["docker", "volume"], ["docker", "image"]):
+                        return FakePopen(argv, returncode=0, out_bytes=b"", **options)
                     if argv[:3] == ["docker", "compose", "up"]:
                         return FakePopen(argv, returncode=0, **options)
                     if argv[0] == "curl":

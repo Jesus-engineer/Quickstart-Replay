@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from .compose import (
+    COMPOSE_PROJECT_LABEL,
     CleanupResult,
     POLL_INTERVAL,
     ProcessStartError,
@@ -28,10 +29,12 @@ from .compose import (
     pending_cleanup,
     run_process_group,
 )
+from .compose_policy import ComposePolicyError, ExistingDockerResources, evaluate_compose_policy
 from .plan import Plan, PlanBlocked, Step, build_plan, run_git
 
 PASS = "PASS"
 FAIL = "FAIL"
+BLOCKED = "BLOCKED"
 ERROR = "ERROR"
 PENDING = "PENDING"
 EXIT_CODE = "exit_code"
@@ -40,9 +43,12 @@ RUN_TIMEOUT = "run_timeout"
 START_ERROR = "start_error"
 INTERRUPTED = "interrupted"
 INTERNAL_ERROR = "internal_error"
+COMPOSE_POLICY = "compose_policy"
+COMPOSE_CONFIG = "compose_config"
 DEFAULT_STEP_TIMEOUT = 300
 DEFAULT_RUN_TIMEOUT = 600
 OUTPUT_LIMIT = 64 * 1024
+COMPOSE_CONFIG_LIMIT = 8 * 1024 * 1024
 
 HANDLED_SIGNALS = tuple(
     getattr(signal, name)
@@ -134,7 +140,9 @@ def attempted_compose_up(result: RunResult) -> bool:
     for step in result.steps:
         if not is_compose_up(step.argv):
             continue
-        if step.status == PENDING:
+        if step.status in {PENDING, BLOCKED}:
+            continue
+        if step.cause == COMPOSE_CONFIG:
             continue
         if step.cause == RUN_TIMEOUT and step.elapsed_seconds == 0.0:
             continue
@@ -202,7 +210,7 @@ def execute_plan(
         if step_result.cause == TIMEOUT and remaining < step_timeout:
             step_result = replace(step_result, cause=RUN_TIMEOUT)
         results[-1] = step_result
-        if step_result.status in {FAIL, ERROR}:
+        if step_result.status in {FAIL, BLOCKED, ERROR}:
             break
     # Steps after the failure or interruption were never attempted; keep them so the report accounts for every line.
     for later, later_step in enumerate(plan.steps[index:], index + 1):
@@ -216,9 +224,13 @@ def execute_plan(
             cwd = _change_directory(cwd, later_step.argv[1])
 
     interrupted_step = next((step_res for step_res in results if step_res.status == ERROR), None)
+    blocked_step = next((step_res for step_res in results if step_res.status == BLOCKED), None)
     failure = next((step_res for step_res in results if step_res.status == FAIL), None)
     if interrupted_step is not None:
         status = ERROR
+        first_failure = None
+    elif blocked_step is not None:
+        status = BLOCKED
         first_failure = None
     elif failure is not None:
         status = FAIL
@@ -267,6 +279,27 @@ def _run_step(
     stop_event: threading.Event | None = None,
 ) -> StepResult:
     started = time.monotonic()
+    step_deadline = started + timeout
+    if is_compose_up(step.argv):
+        checkout = directory if result.cwd == "." else directory.parents[len(result.cwd.split("/")) - 1]
+        project = env.get("COMPOSE_PROJECT_NAME", "")
+        rejection = _validate_compose_up(
+            checkout, directory, result, env, project, started, step_deadline, stop_event,
+        )
+        if rejection is not None:
+            return rejection
+        if stop_event is not None and stop_event.is_set():
+            return replace(
+                result, status=ERROR, exit_code=None, cause=INTERRUPTED,
+                elapsed_seconds=time.monotonic() - started,
+            )
+        timeout = step_deadline - time.monotonic()
+        if timeout <= 0:
+            return replace(
+                result, status=ERROR, exit_code=None, cause=INTERNAL_ERROR,
+                elapsed_seconds=time.monotonic() - started,
+                stderr="compose policy validation timed out",
+            )
     try:
         returncode, stdout_bytes, stderr_bytes, timed_out, interrupted = run_process_group(
             step.argv,
@@ -314,6 +347,208 @@ def _capture(*outputs: bytes | None) -> tuple[str, str, bool]:
     limited = [(output or b"")[:OUTPUT_LIMIT] for output in outputs]
     truncated = any(len(output or b"") > OUTPUT_LIMIT for output in outputs)
     return *(part.decode("utf-8", errors="replace") for part in limited), truncated
+
+
+def _validate_compose_up(
+    checkout: Path,
+    directory: Path,
+    result: StepResult,
+    env: dict[str, str],
+    project: str,
+    started: float,
+    step_deadline: float,
+    stop_event: threading.Event | None,
+) -> StepResult | None:
+    """Validate rendered Compose config and foreign Docker resource names before compose up."""
+    def _error(message: str) -> StepResult:
+        return replace(
+            result, status=ERROR, exit_code=None, cause=INTERNAL_ERROR,
+            elapsed_seconds=time.monotonic() - started, stderr=message,
+        )
+
+    def _interrupted() -> StepResult:
+        return replace(
+            result, status=ERROR, exit_code=None, cause=INTERRUPTED,
+            elapsed_seconds=time.monotonic() - started,
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        return _interrupted()
+    remaining = step_deadline - time.monotonic()
+    if remaining <= 0:
+        return _error("compose policy validation timed out")
+
+    try:
+        returncode, stdout_bytes, stderr_bytes, timed_out, interrupted = run_process_group(
+            ["docker", "compose", "config", "--format", "json"],
+            directory,
+            env,
+            remaining,
+            output_limit=COMPOSE_CONFIG_LIMIT,
+            stop_event=stop_event,
+            grace_seconds=TERMINATE_GRACE_SECONDS,
+            popen=subprocess.Popen,
+        )
+    except ProcessStartError:
+        return _error("could not start docker compose config")
+
+    if interrupted or (stop_event is not None and stop_event.is_set()):
+        return _interrupted()
+    if timed_out:
+        return _error("docker compose config timed out")
+    if returncode != 0:
+        _, stderr, truncated = _capture(None, stderr_bytes)
+        return replace(
+            result,
+            status=FAIL,
+            exit_code=returncode,
+            cause=COMPOSE_CONFIG,
+            elapsed_seconds=time.monotonic() - started,
+            stdout="",
+            stderr=stderr,
+            output_truncated=truncated,
+        )
+    if len(stdout_bytes) > COMPOSE_CONFIG_LIMIT:
+        return _error("docker compose config output exceeded 8 MiB limit")
+
+    try:
+        parsed_config = json.loads(stdout_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return _error("docker compose config produced unreadable JSON")
+
+    existing, list_error = _list_foreign_resources(
+        directory, env, project, started, step_deadline, stop_event, result,
+    )
+    if list_error is not None:
+        return list_error
+    assert existing is not None
+
+    try:
+        reasons = evaluate_compose_policy(parsed_config, checkout, existing)
+    except ComposePolicyError:
+        return _error("docker compose config produced an unexpected JSON structure")
+
+    if reasons:
+        return replace(
+            result,
+            status=BLOCKED,
+            exit_code=None,
+            cause=COMPOSE_POLICY,
+            elapsed_seconds=time.monotonic() - started,
+            stdout="",
+            stderr="\n".join(reasons),
+            output_truncated=False,
+        )
+    return None
+
+
+def _list_foreign_resources(
+    directory: Path,
+    env: dict[str, str],
+    project: str,
+    started: float,
+    step_deadline: float,
+    stop_event: threading.Event | None,
+    result: StepResult,
+) -> tuple[ExistingDockerResources | None, StepResult | None]:
+    """List existing Docker resource names not labeled with the current run's Compose project."""
+    label_filter = f"label={COMPOSE_PROJECT_LABEL}={project}"
+    queries = (
+        ("containers", ["docker", "ps", "-a", "--format", "{{.Names}}"]),
+        ("networks", ["docker", "network", "ls", "--format", "{{.Name}}"]),
+        ("volumes", ["docker", "volume", "ls", "--format", "{{.Name}}"]),
+        ("images", ["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]),
+    )
+    collected: dict[str, frozenset[str]] = {}
+
+    for kind, base_argv in queries:
+        all_names, err = _run_resource_list(
+            base_argv, directory, env, started, step_deadline, stop_event, result, kind,
+        )
+        if err is not None:
+            return None, err
+        own_argv = [*base_argv[:3], "--filter", label_filter, *base_argv[3:]]
+        own_names, err = _run_resource_list(
+            own_argv, directory, env, started, step_deadline, stop_event, result, kind,
+        )
+        if err is not None:
+            return None, err
+        assert all_names is not None and own_names is not None
+        if kind == "images":
+            all_names = {n for n in all_names if not n.startswith("<none>:") and not n.endswith(":<none>")}
+            own_names = {n for n in own_names if not n.startswith("<none>:") and not n.endswith(":<none>")}
+        collected[kind] = frozenset(all_names - own_names)
+
+    return ExistingDockerResources(
+        containers=collected["containers"],
+        networks=collected["networks"],
+        volumes=collected["volumes"],
+        images=collected["images"],
+    ), None
+
+
+def _run_resource_list(
+    argv: list[str],
+    directory: Path,
+    env: dict[str, str],
+    started: float,
+    step_deadline: float,
+    stop_event: threading.Event | None,
+    result: StepResult,
+    kind: str,
+) -> tuple[set[str] | None, StepResult | None]:
+    if stop_event is not None and stop_event.is_set():
+        return None, replace(
+            result, status=ERROR, exit_code=None, cause=INTERRUPTED,
+            elapsed_seconds=time.monotonic() - started,
+        )
+    remaining = step_deadline - time.monotonic()
+    if remaining <= 0:
+        return None, replace(
+            result, status=ERROR, exit_code=None, cause=INTERNAL_ERROR,
+            elapsed_seconds=time.monotonic() - started,
+            stderr=f"listing existing Docker {kind} timed out",
+        )
+    try:
+        returncode, stdout_bytes, _stderr_bytes, timed_out, interrupted = run_process_group(
+            argv,
+            directory,
+            env,
+            remaining,
+            output_limit=COMPOSE_CONFIG_LIMIT,
+            stop_event=stop_event,
+            grace_seconds=TERMINATE_GRACE_SECONDS,
+            popen=subprocess.Popen,
+        )
+    except ProcessStartError:
+        return None, replace(
+            result, status=ERROR, exit_code=None, cause=INTERNAL_ERROR,
+            elapsed_seconds=time.monotonic() - started,
+            stderr=f"could not list existing Docker {kind}",
+        )
+    if interrupted or (stop_event is not None and stop_event.is_set()):
+        return None, replace(
+            result, status=ERROR, exit_code=None, cause=INTERRUPTED,
+            elapsed_seconds=time.monotonic() - started,
+        )
+    if timed_out:
+        return None, replace(
+            result, status=ERROR, exit_code=None, cause=INTERNAL_ERROR,
+            elapsed_seconds=time.monotonic() - started,
+            stderr=f"listing existing Docker {kind} timed out",
+        )
+    if returncode != 0:
+        return None, replace(
+            result, status=ERROR, exit_code=None, cause=INTERNAL_ERROR,
+            elapsed_seconds=time.monotonic() - started,
+            stderr=f"could not list existing Docker {kind}",
+        )
+    names = {
+        line.strip()
+        for line in stdout_bytes.decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    }
+    return names, None
 
 
 @contextmanager
@@ -432,6 +667,9 @@ def _verify_plan(document: dict, expect_status: int, checkout: Path, env: dict[s
     return plan
 
 
+MIN_COMPOSE_VERSION = (2, 24, 0)
+
+
 def _check_compose(workspace: Path, env: dict[str, str]) -> None:
     try:
         result = subprocess.run(
@@ -442,6 +680,113 @@ def _check_compose(workspace: Path, env: dict[str, str]) -> None:
         raise PlanBlocked("Docker Compose is unavailable; check `docker compose version --short`") from error
 
     version = result.stdout.decode("utf-8", errors="replace").strip()
-    match = re.fullmatch(r"v?([0-9]+)\.[0-9]+\.[0-9]+(?:[-+][^\s]+)?", version, flags=re.ASCII)
-    if match is None or int(match[1]) < 2:
-        raise PlanBlocked("Docker Compose v2 or later is required; check `docker compose version --short`")
+    match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][^\s]+)?", version, flags=re.ASCII)
+    if match is None:
+        short = " ".join(version.splitlines()).strip()[:80] or "<empty>"
+        raise PlanBlocked(
+            f"Docker Compose 2.24.0 or later is required; found unreadable version {short!r}; "
+            "check `docker compose version --short`"
+        )
+    parsed_version = (int(match[1]), int(match[2]), int(match[3]))
+    if parsed_version < MIN_COMPOSE_VERSION:
+        raise PlanBlocked(
+            f"Docker Compose 2.24.0 or later is required; found {version}; "
+            "check `docker compose version --short`"
+        )
+
+    _check_compose_config_json(workspace, env, version)
+    _check_docker_context_local(workspace, env)
+
+
+def _is_resolved_probe_path(value: str) -> bool:
+    if not value or value.startswith("~"):
+        return False
+    return value.startswith("/") or Path(value).is_absolute()
+
+
+def _check_compose_config_json(workspace: Path, env: dict[str, str], version: str) -> None:
+    unsupported = f"this Docker Compose version ({version}) does not support `config --format json`; upgrade it"
+    unresolved = f"this Docker Compose version ({version}) does not resolve paths in `config --format json`; upgrade it"
+    probe_yaml = (
+        "services:\n"
+        "  probe:\n"
+        "    image: scratch\n"
+        "    build:\n"
+        "      context: ./x\n"
+        "    volumes:\n"
+        "      - ./x:/a\n"
+        "      - ~/x:/b\n"
+    )
+    with TemporaryDirectory(prefix="quickstart-replay-compose-probe-", dir=workspace) as probe_tmp:
+        probe_dir = Path(probe_tmp)
+        (probe_dir / "compose.yaml").write_text(probe_yaml, encoding="utf-8")
+        try:
+            completed = subprocess.run(
+                ["docker", "compose", "config", "--format", "json"],
+                cwd=probe_dir, env=env, capture_output=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise PlanBlocked(unsupported) from error
+
+    if completed.returncode != 0:
+        raise PlanBlocked(unsupported)
+    try:
+        data = json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise PlanBlocked(unsupported) from error
+
+    if not isinstance(data, dict):
+        raise PlanBlocked(unsupported)
+    services = data.get("services")
+    if not isinstance(services, dict) or not isinstance(services.get("probe"), dict):
+        raise PlanBlocked(unsupported)
+    probe = services["probe"]
+    build = probe.get("build")
+    volumes = probe.get("volumes")
+    if (
+        not isinstance(build, dict)
+        or not isinstance(build.get("context"), str)
+        or not isinstance(volumes, list)
+        or len(volumes) < 2
+    ):
+        raise PlanBlocked(unsupported)
+
+    bind_sources: list[str] = []
+    for mount in volumes:
+        if not isinstance(mount, dict) or not isinstance(mount.get("source"), str):
+            raise PlanBlocked(unsupported)
+        bind_sources.append(mount["source"])
+
+    if not _is_resolved_probe_path(build["context"]) or not all(
+        _is_resolved_probe_path(src) for src in bind_sources[:2]
+    ):
+        raise PlanBlocked(unresolved)
+
+
+def _check_docker_context_local(workspace: Path, env: dict[str, str]) -> None:
+    try:
+        completed = subprocess.run(
+            ["docker", "context", "inspect"],
+            cwd=workspace, env=env, capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PlanBlocked(
+            "could not inspect active Docker context; a local unix:// endpoint is required",
+        ) from error
+
+    if completed.returncode != 0:
+        raise PlanBlocked("could not inspect active Docker context; a local unix:// endpoint is required")
+    try:
+        contexts = json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise PlanBlocked(
+            "could not inspect active Docker context; a local unix:// endpoint is required",
+        ) from error
+
+    if not isinstance(contexts, list) or not contexts or not isinstance(contexts[0], dict):
+        raise PlanBlocked("could not inspect active Docker context; a local unix:// endpoint is required")
+    endpoints = contexts[0].get("Endpoints")
+    docker_ep = endpoints.get("docker") if isinstance(endpoints, dict) else None
+    host = docker_ep.get("Host") if isinstance(docker_ep, dict) else None
+    if not isinstance(host, str) or not host.startswith("unix://"):
+        raise PlanBlocked("remote Docker contexts are not supported; active Docker context must use a unix:// endpoint")
