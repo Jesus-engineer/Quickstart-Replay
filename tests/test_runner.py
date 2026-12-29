@@ -16,7 +16,22 @@ from unittest.mock import patch
 
 from quickstart_replay.cli import main
 from quickstart_replay.plan import Plan, Step
-from quickstart_replay.runner import FAIL, OUTPUT_LIMIT, PASS, PENDING, RUN_TIMEOUT, TIMEOUT, execute_plan
+from quickstart_replay.runner import (
+    BLOCKED,
+    COMPOSE_CONFIG,
+    COMPOSE_CONFIG_LIMIT,
+    COMPOSE_POLICY,
+    ERROR,
+    FAIL,
+    INTERNAL_ERROR,
+    INTERRUPTED,
+    OUTPUT_LIMIT,
+    PASS,
+    PENDING,
+    RUN_TIMEOUT,
+    TIMEOUT,
+    execute_plan,
+)
 from test_plan import CURL, README, PreflightTestCase, RepositoryTestCase
 
 REAL_RUN = subprocess.run
@@ -70,6 +85,10 @@ class RunTests(PreflightTestCase):
         def fake_popen(argv, **options):
             if argv[0] in {"git", "cp"}:
                 return REAL_POPEN(argv, **options)
+            if argv[:3] == ["docker", "compose", "config"]:
+                return _StubPopen(argv, returncode=0, out_bytes=b'{"services": {}}', **options)
+            if argv[:2] in (["docker", "ps"], ["docker", "network"], ["docker", "volume"], ["docker", "image"]):
+                return _StubPopen(argv, returncode=0, out_bytes=b"", **options)
             self.calls.append(argv)
             if argv[:3] == ["docker", "compose", "up"]:
                 if self.on_compose is not None:
@@ -335,6 +354,412 @@ class RunTests(PreflightTestCase):
         self.assertTrue((self.out / "run.json").exists())
         result = self.evidence()
         self.assertEqual(result["first_failure"], {"step": "02", "line": 5, "exit_code": None, "cause": TIMEOUT})
+
+
+class ComposePolicyRunnerIntegrationTests(PreflightTestCase):
+    """Etapa 2 integration tests for compose policy validation before docker compose up."""
+
+    def setUp(self):
+        super().setUp()
+        self.all_calls = []
+        self.up_calls = []
+        self.down_calls = []
+        self.config_handler = lambda argv, options: _StubPopen(
+            argv, returncode=0, out_bytes=b'{"services": {}}', **options,
+        )
+        self.list_handler = lambda argv, options: _StubPopen(argv, returncode=0, out_bytes=b"", **options)
+        self.up_handler = lambda argv, options: _StubPopen(argv, returncode=0, **options)
+        self.cleanup_remaining_stdout = {"ps": b"", "network": b"", "volume": b"", "image": b""}
+
+        def fake_popen(argv, **options):
+            if argv[0] in {"git", "cp"}:
+                return REAL_POPEN(argv, **options)
+            self.all_calls.append(list(argv))
+            if argv[:3] == ["docker", "compose", "config"]:
+                return self.config_handler(argv, options)
+            if argv[:2] in (["docker", "ps"], ["docker", "network"], ["docker", "volume"], ["docker", "image"]):
+                return self.list_handler(argv, options)
+            if argv[:3] == ["docker", "compose", "up"]:
+                self.up_calls.append(list(argv))
+                return self.up_handler(argv, options)
+            if argv[0] == "curl":
+                return _StubPopen(argv, returncode=0, **options)
+            return _StubPopen(argv, returncode=0, **options)
+
+        def fake_cleanup_run(argv, workdir, env, timeout):
+            if argv[:2] == ["docker", "compose"] and "down" in argv:
+                self.down_calls.append(list(argv))
+                return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+            resource = argv[1]
+            return SimpleNamespace(
+                returncode=0,
+                stdout=self.cleanup_remaining_stdout.get(resource, b""),
+                stderr=b"",
+            )
+
+        popen = patch("quickstart_replay.runner.subprocess.Popen", side_effect=fake_popen)
+        cleanup = patch("quickstart_replay.compose._run_isolated", side_effect=fake_cleanup_run)
+        popen.start()
+        cleanup.start()
+        self.addCleanup(popen.stop)
+        self.addCleanup(cleanup.stop)
+
+    def run_cli(self, *extra):
+        self.save(asdict(self.plan()))
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            status = main(["run", "--plan", str(self.plan_path), "--out", str(self.out), *extra])
+        return status, output.getvalue(), errors.getvalue()
+
+    def evidence(self):
+        return json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+
+    def test_policy_violation_blocks_step_and_run_without_running_up_or_down(self):
+        secret = "TOP_SECRET_POLICY_VAL_42"
+        payload = {
+            "services": {
+                "web": {
+                    "privileged": True,
+                    "environment": {"API_KEY": secret},
+                },
+            },
+        }
+        self.config_handler = lambda argv, options: _StubPopen(
+            argv,
+            returncode=0,
+            out_bytes=json.dumps(payload).encode("utf-8"),
+            err_bytes=f"compose warning {secret}".encode("utf-8"),
+            **options,
+        )
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 2)
+        self.assertEqual(self.up_calls, [])
+        self.assertEqual(self.down_calls, [])
+        self.assertIn(
+            f"BLOCKED: README.md:5: {COMPOSE}: service web: privileged is enabled",
+            errors,
+        )
+        run_text = (self.out / "run.json").read_text(encoding="utf-8")
+        self.assertNotIn(secret, run_text)
+        self.assertNotIn(secret, output)
+        self.assertNotIn(secret, errors)
+        result = self.evidence()
+        self.assertEqual(result["status"], BLOCKED)
+        self.assertIsNone(result["first_failure"])
+        self.assertEqual([s["status"] for s in result["steps"]], [PASS, BLOCKED, PENDING])
+        self.assertEqual(result["steps"][1]["cause"], COMPOSE_POLICY)
+        self.assertEqual(result["steps"][1]["stderr"], "service web: privileged is enabled")
+        self.assertEqual(result["steps"][1]["stdout"], "")
+
+    def test_config_error_fails_with_compose_config_and_64kib_stderr_limit_without_up_or_down(self):
+        big_err = b"E" * (OUTPUT_LIMIT + 512)
+        self.config_handler = lambda argv, options: _StubPopen(
+            argv, returncode=14, err_bytes=big_err, **options,
+        )
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 1)
+        self.assertEqual(self.up_calls, [])
+        self.assertEqual(self.down_calls, [])
+        self.assertIn(f"FAIL: README.md:5: {COMPOSE}", errors)
+        result = self.evidence()
+        self.assertEqual(result["status"], FAIL)
+        self.assertEqual(
+            result["first_failure"],
+            {"step": "02", "line": 5, "exit_code": 14, "cause": COMPOSE_CONFIG},
+        )
+        self.assertEqual(result["steps"][1]["output_truncated"], True)
+        self.assertEqual(len(result["steps"][1]["stderr"]), OUTPUT_LIMIT)
+        self.assertEqual(result["steps"][1]["stdout"], "")
+
+    def test_internal_error_cases_exit_3_without_up_and_do_not_copy_compose_stderr(self):
+        secret_err = b"COMPOSE_STDERR_SECRET_DO_NOT_LEAK"
+        cases = (
+            ("start_error", lambda argv, opts: (_ for _ in ()).throw(FileNotFoundError(2, "missing", "docker")), None),
+            ("unreadable_json", lambda argv, opts: _StubPopen(argv, returncode=0, out_bytes=b"{bad", err_bytes=secret_err, **opts), None),
+            ("unexpected_shape", lambda argv, opts: _StubPopen(argv, returncode=0, out_bytes=b"{}", err_bytes=secret_err, **opts), None),
+            ("over_8mib", lambda argv, opts: _StubPopen(argv, returncode=0, out_bytes=b" " * (COMPOSE_CONFIG_LIMIT + 1), err_bytes=secret_err, **opts), None),
+            ("list_error", None, lambda argv, opts: _StubPopen(argv, returncode=1, err_bytes=secret_err, **opts)),
+        )
+        for label, cfg_h, list_h in cases:
+            with self.subTest(label=label):
+                self.up_calls.clear()
+                self.config_handler = cfg_h or (
+                    lambda argv, opts: _StubPopen(argv, returncode=0, out_bytes=b'{"services": {}}', **opts)
+                )
+                self.list_handler = list_h or (
+                    lambda argv, opts: _StubPopen(argv, returncode=0, out_bytes=b"", **opts)
+                )
+
+                status, output, errors = self.run_cli()
+
+                self.assertEqual(status, 3)
+                self.assertEqual(self.up_calls, [])
+                self.assertNotIn("COMPOSE_STDERR_SECRET_DO_NOT_LEAK", errors)
+                self.assertNotIn("COMPOSE_STDERR_SECRET_DO_NOT_LEAK", output)
+                result = self.evidence()
+                self.assertEqual(result["status"], ERROR)
+                self.assertIsNone(result["first_failure"])
+                self.assertEqual(result["steps"][1]["status"], ERROR)
+                self.assertEqual(result["steps"][1]["cause"], INTERNAL_ERROR)
+                self.assertNotIn("COMPOSE_STDERR_SECRET_DO_NOT_LEAK", result["steps"][1]["stderr"])
+
+    def test_signal_during_validation_records_interrupted_without_up(self):
+        stop_event = threading.Event()
+
+        def interrupt_during_config(argv, options):
+            stop_event.set()
+            return _StubPopen(argv, returncode=0, out_bytes=b'{"services": {}}', **options)
+
+        self.config_handler = interrupt_during_config
+        result = execute_plan(self.repo, self.plan(), stop_event=stop_event)
+
+        self.assertEqual(self.up_calls, [])
+        self.assertEqual(result.status, ERROR)
+        self.assertIsNone(result.first_failure)
+        self.assertTrue(result.interrupted)
+        self.assertEqual(result.steps[1].status, ERROR)
+        self.assertEqual(result.steps[1].cause, INTERRUPTED)
+
+    def test_valid_config_over_64kib_is_validated_completely(self):
+        padding = "x" * (OUTPUT_LIMIT + 4096)
+        blocked_payload = {
+            "services": {
+                "a_pad": {"image": "nginx:1.27", "environment": {"BIG": padding}},
+                "z_bad": {"privileged": True},
+            },
+        }
+        self.config_handler = lambda argv, opts: _StubPopen(
+            argv, returncode=0, out_bytes=json.dumps(blocked_payload).encode("utf-8"), **opts,
+        )
+        status, _, _ = self.run_cli()
+        self.assertEqual(status, 2)
+        self.assertEqual(self.up_calls, [])
+        self.assertEqual(self.evidence()["steps"][1]["cause"], COMPOSE_POLICY)
+
+        clean_payload = {
+            "services": {
+                "a_pad": {"image": "nginx:1.27", "environment": {"BIG": padding}},
+                "z_ok": {"image": "busybox:1.36"},
+            },
+        }
+        self.config_handler = lambda argv, opts: _StubPopen(
+            argv, returncode=0, out_bytes=json.dumps(clean_payload).encode("utf-8"), **opts,
+        )
+        status, _, _ = self.run_cli()
+        self.assertEqual(status, 0)
+        self.assertEqual(len(self.up_calls), 1)
+
+    def test_shared_timeout_budget_across_config_listing_and_up(self):
+        seen_timeouts = []
+        now = [0.0]
+
+        def fake_run_pg(argv, cwd, env, timeout, **kwargs):
+            seen_timeouts.append((argv[:3], timeout))
+            if argv[:3] == ["docker", "compose", "config"]:
+                now[0] += 3.0
+                return 0, b'{"services": {}}', b"", False, False
+            if argv[:2] in (["docker", "ps"], ["docker", "network"], ["docker", "volume"], ["docker", "image"]):
+                now[0] += 0.5
+                return 0, b"", b"", False, False
+            if argv[:3] == ["docker", "compose", "up"]:
+                self.up_calls.append(list(argv))
+                return 0, b"", b"", False, False
+            return 0, b"", b"", False, False
+
+        with patch("quickstart_replay.runner.time", SimpleNamespace(monotonic=lambda: now[0])), patch(
+            "quickstart_replay.runner.run_process_group", side_effect=fake_run_pg,
+        ):
+            result = execute_plan(self.repo, self.plan(), step_timeout=20.0, run_timeout=100.0)
+
+        self.assertEqual(result.status, PASS)
+        up_entry = next(t for cmd, t in seen_timeouts if cmd == ["docker", "compose", "up"])
+        # config took 3.0s and 8 listing commands took 4.0s -> up gets 13.0s remaining.
+        self.assertAlmostEqual(up_entry, 13.0, places=5)
+
+    def test_shared_timeout_exhausted_before_up_returns_error_without_up_for_step_and_run_limits(self):
+        for label, step_t, run_t in (("step_timeout", 2.0, 100.0), ("run_timeout", 100.0, 2.0)):
+            with self.subTest(label=label):
+                self.up_calls.clear()
+                now = [0.0]
+
+                def fake_run_pg(argv, cwd, env, timeout, **kwargs):
+                    if argv[:3] == ["docker", "compose", "config"]:
+                        now[0] += 3.0
+                        return 0, b'{"services": {}}', b"", False, False
+                    if argv[:3] == ["docker", "compose", "up"]:
+                        self.up_calls.append(list(argv))
+                    return 0, b"", b"", False, False
+
+                with patch("quickstart_replay.runner.time", SimpleNamespace(monotonic=lambda: now[0])), patch(
+                    "quickstart_replay.runner.run_process_group", side_effect=fake_run_pg,
+                ):
+                    result = execute_plan(self.repo, self.plan(), step_timeout=step_t, run_timeout=run_t)
+
+                self.assertEqual(self.up_calls, [])
+                self.assertEqual(result.status, ERROR)
+                self.assertEqual(result.steps[1].status, ERROR)
+                self.assertEqual(result.steps[1].cause, INTERNAL_ERROR)
+
+    def test_two_ups_blocked_second_cleans_up_first_and_ignores_own_project_resources(self):
+        self.commit(
+            "## Quickstart (Linux)\n\n```bash\n"
+            "cd demo\n"
+            f"{COMPOSE}\n"
+            f"{COMPOSE}\n"
+            f"{CURL}\n"
+            "```\n"
+        )
+        config_calls = [0]
+
+        def config_for_two_ups(argv, options):
+            config_calls[0] += 1
+            if config_calls[0] == 1:
+                payload = {"services": {"web": {"container_name": "own-ctr"}}}
+            else:
+                payload = {"services": {"web": {"container_name": "own-ctr", "privileged": True}}}
+            return _StubPopen(argv, returncode=0, out_bytes=json.dumps(payload).encode("utf-8"), **options)
+
+        def list_with_own_container(argv, options):
+            if argv[:2] == ["docker", "ps"]:
+                # Both unfiltered and project-filtered queries include "own-ctr" -> belongs to this run!
+                return _StubPopen(argv, returncode=0, out_bytes=b"own-ctr\n", **options)
+            return _StubPopen(argv, returncode=0, out_bytes=b"", **options)
+
+        self.config_handler = config_for_two_ups
+        self.list_handler = list_with_own_container
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 2)
+        self.assertEqual(len(self.up_calls), 1)
+        self.assertEqual(len(self.down_calls), 1)
+        result = self.evidence()
+        self.assertEqual(result["status"], BLOCKED)
+        self.assertEqual([s["status"] for s in result["steps"]], [PASS, PASS, BLOCKED, PENDING])
+        # own-ctr belonged to this run so only privileged is reported.
+        self.assertEqual(result["steps"][2]["stderr"], "service web: privileged is enabled")
+
+        # Incomplete cleanup after BLOCKED on second up exits 3.
+        config_calls[0] = 0
+        self.up_calls.clear()
+        self.down_calls.clear()
+        self.cleanup_remaining_stdout["ps"] = b"stuck-ctr\n"
+        status, _, errors = self.run_cli()
+        self.assertEqual(status, 3)
+        self.assertIn("ERROR: cleanup incomplete", errors)
+
+    def test_valid_config_over_8mib_returns_internal_error_without_up(self):
+        prefix = b'{"services":{"web":{"image":"nginx:1.27","labels":{"pad":"'
+        suffix = b'"}}}}'
+        pad_len = (COMPOSE_CONFIG_LIMIT + 1) - len(prefix) - len(suffix)
+        oversized_valid_json = prefix + (b"a" * pad_len) + suffix
+        self.assertEqual(len(oversized_valid_json), COMPOSE_CONFIG_LIMIT + 1)
+        self.config_handler = lambda argv, opts: _StubPopen(
+            argv, returncode=0, out_bytes=oversized_valid_json, **opts,
+        )
+
+        status, output, errors = self.run_cli()
+
+        self.assertEqual(status, 3)
+        self.assertEqual(self.up_calls, [])
+        result = self.evidence()
+        self.assertEqual(result["status"], ERROR)
+        self.assertIsNone(result["first_failure"])
+        self.assertEqual(result["steps"][1]["status"], ERROR)
+        self.assertEqual(result["steps"][1]["cause"], INTERNAL_ERROR)
+        self.assertIn("8 MiB", result["steps"][1]["stderr"])
+        self.assertIn("8 MiB", errors)
+
+    def test_config_timeout_returns_internal_error_never_compose_config_without_up(self):
+        self.config_handler = lambda argv, opts: _StubPopen(
+            argv,
+            returncode=1,
+            err_bytes=b"COMPOSE_TIMEOUT_STDERR_SECRET",
+            hang=True,
+            **opts,
+        )
+        with patch("quickstart_replay.runner.TERMINATE_GRACE_SECONDS", 0.05):
+            status, output, errors = self.run_cli("--step-timeout", "1", "--run-timeout", "10")
+
+        self.assertEqual(status, 3)
+        self.assertEqual(self.up_calls, [])
+        self.assertNotIn("COMPOSE_TIMEOUT_STDERR_SECRET", errors)
+        result = self.evidence()
+        self.assertEqual(result["status"], ERROR)
+        self.assertIsNone(result["first_failure"])
+        self.assertEqual(result["steps"][1]["status"], ERROR)
+        self.assertEqual(result["steps"][1]["cause"], INTERNAL_ERROR)
+        self.assertNotEqual(result["steps"][1]["cause"], COMPOSE_CONFIG)
+        self.assertNotIn("COMPOSE_TIMEOUT_STDERR_SECRET", result["steps"][1]["stderr"])
+
+    def test_foreign_resources_without_project_label_block_before_up(self):
+        cases = (
+            (
+                "containers",
+                ["docker", "ps"],
+                b"foreign-ctr\n",
+                {"services": {"web": {"container_name": "foreign-ctr"}}},
+                "container_name collides with an existing container",
+            ),
+            (
+                "networks",
+                ["docker", "network"],
+                b"foreign-net\n",
+                {"services": {"web": {}}, "networks": {"app": {"name": "foreign-net"}}},
+                "network app: name collides with an existing network",
+            ),
+            (
+                "volumes",
+                ["docker", "volume"],
+                b"foreign-vol\n",
+                {"services": {"web": {}}, "volumes": {"data": {"name": "foreign-vol"}}},
+                "volume data: name collides with an existing volume",
+            ),
+            (
+                "images",
+                ["docker", "image"],
+                b"foreign-img:latest\n",
+                {
+                    "services": {
+                        "web": {
+                            "build": {"context": "https://github.com/example/repo.git"},
+                            "image": "foreign-img",
+                        },
+                    },
+                },
+                "image collides with an existing image when build is set",
+            ),
+        )
+        for kind, cmd_prefix, all_stdout, config_payload, expected_reason in cases:
+            with self.subTest(kind=kind):
+                self.up_calls.clear()
+                self.down_calls.clear()
+                self.config_handler = lambda argv, opts, p=config_payload: _StubPopen(
+                    argv, returncode=0, out_bytes=json.dumps(p).encode("utf-8"), **opts,
+                )
+
+                def list_foreign(argv, opts, prefix=cmd_prefix, out=all_stdout):
+                    if argv[:2] == prefix and "--filter" not in argv:
+                        return _StubPopen(argv, returncode=0, out_bytes=out, **opts)
+                    return _StubPopen(argv, returncode=0, out_bytes=b"", **opts)
+
+                self.list_handler = list_foreign
+
+                status, output, errors = self.run_cli()
+
+                self.assertEqual(status, 2)
+                self.assertEqual(self.up_calls, [])
+                self.assertEqual(self.down_calls, [])
+                result = self.evidence()
+                self.assertEqual(result["status"], BLOCKED)
+                self.assertIsNone(result["first_failure"])
+                self.assertEqual(result["steps"][1]["status"], BLOCKED)
+                self.assertEqual(result["steps"][1]["cause"], COMPOSE_POLICY)
+                self.assertIn(expected_reason, result["steps"][1]["stderr"])
 
 
 class StepTests(RepositoryTestCase):

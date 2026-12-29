@@ -257,7 +257,7 @@ class LinuxComposeIntegrationTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 1, completed.stderr)
         run_data = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(run_data["status"], "FAIL")
-        self.assertEqual(run_data["first_failure"]["cause"], "exit_code")
+        self.assertEqual(run_data["first_failure"]["cause"], "compose_config")
         self.assertEqual(run_data["cleanup"]["status"], "complete")
         self._assert_clean_after_run(run_data["compose_project"], before_status)
 
@@ -355,6 +355,96 @@ class LinuxComposeIntegrationTests(unittest.TestCase):
         self.assertEqual(run_data["steps"][1]["cause"], "interrupted")
         self.assertEqual(run_data["steps"][2]["status"], "PENDING")
         self.assertEqual(run_data["cleanup"]["status"], "complete")
+        self._assert_clean_after_run(run_data["compose_project"], before_status)
+
+    def test_privileged_service_is_blocked_without_creating_resources(self):
+        compose_yaml = (
+            "services:\n"
+            "  web:\n"
+            "    image: busybox:1.36\n"
+            "    privileged: true\n"
+            '    command: ["sh", "-c", "sleep 60"]\n'
+        )
+        readme = (
+            "## Quickstart (Linux)\n\n```bash\n"
+            "cd demo\n"
+            "docker compose up -d --wait --wait-timeout 15\n"
+            f"curl --fail --silent --show-error http://127.0.0.1:{self.port}/health\n"
+            "```\n"
+        )
+        self._commit_fixture(readme=readme, compose_yaml=compose_yaml)
+        self._build_plan()
+        before_status = self._git("status", "--porcelain")
+
+        completed = subprocess.run(
+            [
+                sys.executable, "-m", "quickstart_replay.cli", "run",
+                "--plan", str(self.plan_path), "--out", str(self.out),
+            ],
+            env=self._cli_env(), capture_output=True, text=True, check=False, timeout=120,
+        )
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        self.assertIn("BLOCKED:", completed.stderr)
+        run_data = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(run_data["status"], "BLOCKED")
+        self.assertIsNone(run_data["first_failure"])
+        self.assertEqual(run_data["steps"][1]["status"], "BLOCKED")
+        self.assertEqual(run_data["steps"][1]["cause"], "compose_policy")
+        self.assertEqual(run_data["steps"][2]["status"], "PENDING")
+        self.assertEqual(run_data["cleanup"]["status"], "complete")
+        self._assert_clean_after_run(run_data["compose_project"], before_status)
+
+    def test_colliding_container_name_is_blocked_and_leaves_foreign_container_intact(self):
+        foreign_name = f"qr-foreign-{uuid.uuid4().hex[:12]}"
+        subprocess.run(
+            ["docker", "run", "-d", "--name", foreign_name, "busybox:1.36", "sleep", "300"],
+            capture_output=True, check=True, timeout=30,
+        )
+        self.addCleanup(
+            lambda: subprocess.run(
+                ["docker", "rm", "-f", foreign_name],
+                capture_output=True, check=False, timeout=15,
+            )
+        )
+        before_id = subprocess.run(
+            ["docker", "inspect", "-f", "{{.Id}} {{.State.Running}}", foreign_name],
+            capture_output=True, text=True, check=True, timeout=15,
+        ).stdout.strip()
+
+        compose_yaml = (
+            "services:\n"
+            "  web:\n"
+            "    image: busybox:1.36\n"
+            f"    container_name: {foreign_name}\n"
+            '    command: ["sh", "-c", "sleep 60"]\n'
+        )
+        readme = (
+            "## Quickstart (Linux)\n\n```bash\n"
+            "cd demo\n"
+            "docker compose up -d --wait --wait-timeout 15\n"
+            f"curl --fail --silent --show-error http://127.0.0.1:{self.port}/health\n"
+            "```\n"
+        )
+        self._commit_fixture(readme=readme, compose_yaml=compose_yaml)
+        self._build_plan()
+        before_status = self._git("status", "--porcelain")
+
+        completed = subprocess.run(
+            [
+                sys.executable, "-m", "quickstart_replay.cli", "run",
+                "--plan", str(self.plan_path), "--out", str(self.out),
+            ],
+            env=self._cli_env(), capture_output=True, text=True, check=False, timeout=120,
+        )
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        run_data = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(run_data["status"], "BLOCKED")
+        self.assertEqual(run_data["steps"][1]["cause"], "compose_policy")
+        after_id = subprocess.run(
+            ["docker", "inspect", "-f", "{{.Id}} {{.State.Running}}", foreign_name],
+            capture_output=True, text=True, check=True, timeout=15,
+        ).stdout.strip()
+        self.assertEqual(after_id, before_id)
         self._assert_clean_after_run(run_data["compose_project"], before_status)
 
 
