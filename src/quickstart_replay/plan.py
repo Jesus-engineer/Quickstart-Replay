@@ -54,20 +54,31 @@ SHELL_LINE = re.compile(rf"(?P<command>{SHELL_WORD}(?:[ \t]+{SHELL_WORD})*)(?:[ 
 LOOPBACK_AUTHORITY = re.compile(r"(?:localhost|[0-9.]+|\[[0-9A-Fa-f:]+\])(?::[0-9]+)?", re.IGNORECASE)
 
 
-def build_plan(repo: Path, ref: str, readme: str, section: str, expect_status: int = 200) -> Plan:
+def build_plan(
+    repo: Path,
+    ref: str,
+    readme: str,
+    section: str,
+    expect_status: int = 200,
+    *,
+    git_env: dict[str, str] | None = None,
+) -> Plan:
     if not 100 <= expect_status <= 599:
         raise PlanBlocked("the expected HTTP status must be between 100 and 599")
 
-    env = {name: value for name, value in os.environ.items() if name not in GIT_REPOSITORY_OVERRIDES}
+    env = {
+        name: value for name, value in (os.environ if git_env is None else git_env).items()
+        if name not in GIT_REPOSITORY_OVERRIDES
+    }
     env["GIT_NO_LAZY_FETCH"] = "1"
-    root_path = _git(repo, env, "rev-parse", "--show-toplevel").removesuffix(b"\n")
+    root_path = run_git(repo, env, "rev-parse", "--show-toplevel").removesuffix(b"\n")
     root = Path(os.fsdecode(root_path))
-    revision = _git(root, env, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    revision = run_git(root, env, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     commit = revision.decode("ascii").strip()
 
     modes = {".": DIRECTORY_MODE}
     objects = {}
-    tree = _git(root, env, "ls-tree", "-r", "-t", "-z", commit)
+    tree = run_git(root, env, "ls-tree", "-r", "-t", "-z", commit)
     for entry in tree.split(b"\0")[:-1]:
         metadata, _, path = entry.partition(b"\t")
         mode, _, object_id = metadata.decode("ascii").split()
@@ -78,7 +89,7 @@ def build_plan(repo: Path, ref: str, readme: str, section: str, expect_status: i
     readme = _checkout_path(readme, ".", modes)
     if modes.get(readme) not in FILE_MODES:
         raise PlanBlocked(f"{readme}: expected a regular README file tracked at {commit}")
-    content = _git(root, env, "cat-file", "blob", objects[readme])
+    content = run_git(root, env, "cat-file", "blob", objects[readme])
     try:
         markdown = content.decode("utf-8-sig")
     except UnicodeDecodeError as error:
@@ -124,14 +135,17 @@ def build_plan(repo: Path, ref: str, readme: str, section: str, expect_status: i
     )
 
 
-def _git(repo: Path, env: dict[str, str], *args: str) -> bytes:
+def run_git(repo: Path, env: dict[str, str], *args: str) -> bytes:
     try:
         result = subprocess.run(
-            ["git", "--no-replace-objects", *args], cwd=repo, env=env, capture_output=True, check=True,
+            ["git", "--no-replace-objects", *args], cwd=repo, env=env,
+            capture_output=True, check=True, timeout=60,
         )
     except subprocess.CalledProcessError as error:
         detail = error.stderr.decode("utf-8", errors="replace").strip()
         raise PlanBlocked(f"Git {' '.join(args[:2])} failed: {detail or f'exit {error.returncode}'}") from error
+    except subprocess.TimeoutExpired as error:
+        raise PlanBlocked(f"Git {' '.join(args[:2])} timed out after {error.timeout} seconds") from error
     except OSError as error:
         raise PlanBlocked(f"cannot run Git in {repo}: {error}") from error
     return result.stdout

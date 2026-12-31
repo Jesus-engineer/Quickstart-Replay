@@ -1,0 +1,173 @@
+name: Fixture
+
+on:
+  pull_request:
+    branches:
+      - develop
+    paths:
+      - "examples/fastapi-compose/**"
+      - ".github/workflows/fixture.yml"
+  push:
+    branches:
+      - develop
+    paths:
+      - "examples/fastapi-compose/**"
+      - ".github/workflows/fixture.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  original:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      COMPOSE_PROJECT_NAME: fastapi-compose-original
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          docker --version
+          docker compose version
+
+      - name: Run original quickstart without .env
+        shell: bash
+        working-directory: examples/fastapi-compose
+        run: |
+          set -euo pipefail
+          if [ -e .env ]; then
+            echo "Expected .env to be absent before original run" >&2
+            exit 1
+          fi
+
+          set +e
+          output="$(docker compose up -d --wait --wait-timeout 60 2>&1)"
+          status=$?
+          set -e
+
+          printf '%s\n' "$output"
+
+          if [ "$status" -ne 1 ]; then
+            echo "Expected exit code 1, got ${status}" >&2
+            exit 1
+          fi
+
+          if ! printf '%s\n' "$output" | grep -Fq '.env'; then
+            echo "Expected Compose error message to mention .env" >&2
+            exit 1
+          fi
+
+          containers="$(docker ps -aq --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          if [ -n "$containers" ]; then
+            echo "Expected no containers for project ${COMPOSE_PROJECT_NAME}, found:" >&2
+            printf '%s\n' "$containers" >&2
+            exit 1
+          fi
+
+      - name: Clean up and verify state
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -p "${COMPOSE_PROJECT_NAME}" down --volumes --rmi local
+
+          containers="$(docker ps -aq --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          networks="$(docker network ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          images="$(docker images -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+
+          if [ -n "$containers" ] || [ -n "$networks" ] || [ -n "$volumes" ] || [ -n "$images" ]; then
+            echo "Leftover Docker resources for project ${COMPOSE_PROJECT_NAME}:" >&2
+            echo "containers=${containers}" >&2
+            echo "networks=${networks}" >&2
+            echo "volumes=${volumes}" >&2
+            echo "images=${images}" >&2
+            exit 1
+          fi
+
+          tracked_changes="$(git status --porcelain --untracked-files=no)"
+          if [ -n "$tracked_changes" ]; then
+            echo "Unexpected changes in tracked files:" >&2
+            printf '%s\n' "$tracked_changes" >&2
+            exit 1
+          fi
+
+  healthy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      COMPOSE_PROJECT_NAME: fastapi-compose-healthy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          docker --version
+          docker compose version
+
+      - name: Run healthy quickstart and verify /health
+        shell: bash
+        working-directory: examples/fastapi-compose
+        run: |
+          set -euo pipefail
+          cp .env.example .env
+          docker compose up -d --wait --wait-timeout 60
+
+          response="$(curl --silent --show-error --write-out '\n%{http_code}' http://127.0.0.1:18080/health)"
+          http_code="${response##*$'\n'}"
+          body="${response%$'\n'*}"
+
+          echo "HTTP ${http_code}: ${body}"
+
+          if [ "$http_code" -ne 200 ]; then
+            echo "Expected HTTP 200, got ${http_code}" >&2
+            exit 1
+          fi
+
+          if [ "$body" != '{"status":"ok"}' ]; then
+            echo "Expected response body {\"status\":\"ok\"}, got: ${body}" >&2
+            exit 1
+          fi
+
+      - name: Clean up and verify state
+        if: always()
+        shell: bash
+        working-directory: examples/fastapi-compose
+        run: |
+          set -euo pipefail
+          docker compose -p "${COMPOSE_PROJECT_NAME}" down --volumes --rmi local
+          rm -f .env
+
+          containers="$(docker ps -aq --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          networks="$(docker network ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+          images="$(docker images -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}")"
+
+          if [ -n "$containers" ] || [ -n "$networks" ] || [ -n "$volumes" ] || [ -n "$images" ]; then
+            echo "Leftover Docker resources for project ${COMPOSE_PROJECT_NAME}:" >&2
+            echo "containers=${containers}" >&2
+            echo "networks=${networks}" >&2
+            echo "volumes=${volumes}" >&2
+            echo "images=${images}" >&2
+            exit 1
+          fi
+
+          tracked_changes="$(git status --porcelain --untracked-files=no)"
+          if [ -n "$tracked_changes" ]; then
+            echo "Unexpected changes in tracked files:" >&2
+            printf '%s\n' "$tracked_changes" >&2
+            exit 1
+          fi
